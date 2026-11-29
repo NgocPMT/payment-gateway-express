@@ -206,6 +206,21 @@ async function runBestEffortCompensate<TPrepared>(
   }
 }
 
+async function runBestEffortFinalize<TPrepared>(
+  finalize: ((prepared: TPrepared) => Promise<void>) | undefined,
+  prepared: TPrepared,
+): Promise<void> {
+  if (!finalize) {
+    return;
+  }
+
+  try {
+    await finalize(prepared);
+  } catch {
+    // Post-commit cleanup must not fail an already-committed operation.
+  }
+}
+
 /**
  * Runs an idempotent mutation and marks the idempotency record COMPLETED inside
  * the same database transaction, ensuring both commit atomically before the HTTP
@@ -245,7 +260,8 @@ export async function executeIdempotent<T>(
  * (such as PayOS). Phase 1 (`prepare`) executes outside any database transaction,
  * and Phase 2 (`commitInTx`) persists the result and marks the idempotency record
  * COMPLETED atomically in one transaction. Cleans up IN_PROGRESS and invokes
- * optional best-effort `compensate` if Phase 2 fails.
+ * optional best-effort `compensate` if Phase 2 fails, then runs `finalize` after
+ * the transaction commits (or after failure cleanup).
  */
 export async function executeExternalIdempotent<TPrepared, TResult>(
   res: Response,
@@ -253,6 +269,7 @@ export async function executeExternalIdempotent<TPrepared, TResult>(
   prepare: () => Promise<TPrepared>,
   commitInTx: (prepared: TPrepared, tx?: DbExecutor) => Promise<TResult>,
   compensate?: (prepared: TPrepared, error: unknown) => Promise<void>,
+  finalize?: (prepared: TPrepared) => Promise<void>,
 ): Promise<TResult> {
   const ctx = res.locals.idempotency;
   if (!ctx) {
@@ -262,6 +279,8 @@ export async function executeExternalIdempotent<TPrepared, TResult>(
     } catch (error) {
       await runBestEffortCompensate(compensate, prepared, error);
       throw error;
+    } finally {
+      await runBestEffortFinalize(finalize, prepared);
     }
   }
 
@@ -290,6 +309,8 @@ export async function executeExternalIdempotent<TPrepared, TResult>(
     await runBestEffortCompensate(compensate, prepared, error);
     await ctx.store.deleteById(ctx.recordId);
     throw error;
+  } finally {
+    await runBestEffortFinalize(finalize, prepared);
   }
 }
 

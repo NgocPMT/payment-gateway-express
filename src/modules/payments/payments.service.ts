@@ -238,14 +238,19 @@ export class PaymentsService {
       }
     };
 
+    if (tx) {
+      return persist(tx);
+    }
+
     try {
-      if (tx) {
-        return await persist(tx);
-      }
       return await this.repository.runInTransaction(persist);
     } finally {
       await this.releaseOrderLock(prepared.lockKey, prepared.lockToken);
     }
+  }
+
+  async releasePreparedOrderLock(prepared: PreparedPaymentCreation): Promise<void> {
+    await this.releaseOrderLock(prepared.lockKey, prepared.lockToken);
   }
 
   async compensatePaymentCreation(prepared: PreparedPaymentCreation): Promise<void> {

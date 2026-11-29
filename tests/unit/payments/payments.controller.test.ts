@@ -64,18 +64,22 @@ describe('PaymentsController', () => {
     const preparePaymentCreation = vi.fn().mockResolvedValue(prepared);
     const commitPaymentCreation = vi.fn().mockResolvedValue(payment);
     const compensatePaymentCreation = vi.fn().mockResolvedValue(undefined);
+    const releasePreparedOrderLock = vi.fn().mockResolvedValue(undefined);
 
     const spy = vi
       .spyOn(idempotencyMiddleware, 'executeExternalIdempotent')
-      .mockImplementation(async (_res, _status, prepare, commit) => {
+      .mockImplementation(async (_res, _status, prepare, commit, _compensate, finalize) => {
         const prep = await prepare();
-        return commit(prep, undefined as never);
+        const committed = await commit(prep, undefined as never);
+        await finalize?.(prep);
+        return committed;
       });
 
     const controller = new PaymentsController({
       preparePaymentCreation,
       commitPaymentCreation,
       compensatePaymentCreation,
+      releasePreparedOrderLock,
     } as unknown as PaymentsService);
 
     const req = { user: { id: 'user-1' } } as Request;
@@ -91,6 +95,7 @@ describe('PaymentsController', () => {
       expiresInSeconds: 300,
     });
     expect(commitPaymentCreation).toHaveBeenCalledWith(prepared, undefined);
+    expect(releasePreparedOrderLock).toHaveBeenCalledWith(prepared);
     expect(spy.mock.calls[0]?.length).toBe(6);
     expect(res.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_201_CREATED);
     expect(res.json).toHaveBeenCalledWith(payment);

@@ -30,6 +30,7 @@ export class PaymentsController {
         () => this.service.preparePaymentCreation(userId, input),
         (prepared, tx) => this.service.commitPaymentCreation(prepared, tx),
         (prepared) => this.service.compensatePaymentCreation(prepared),
+        (prepared) => this.service.releasePreparedOrderLock(prepared),
       );
       res.status(HTTP_STATUS.HTTP_201_CREATED).json(result);
     } catch (error) {

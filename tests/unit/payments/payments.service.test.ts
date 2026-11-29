@@ -169,7 +169,7 @@ describe('PaymentsService', () => {
       );
       expect(mockRedis.eval).not.toHaveBeenCalled();
 
-      const dto = await service.commitPaymentCreation(prepared, fakeTx);
+      const dto = await service.commitPaymentCreation(prepared);
 
       expect(mockOrders.lockOwnedOrder).toHaveBeenCalledWith(USER_ID, ORDER_ID, fakeTx);
       expect(mockRepo.createPayment).toHaveBeenCalledTimes(1);
@@ -412,7 +412,7 @@ describe('PaymentsService', () => {
         .fn()
         .mockResolvedValue(buildOrder({ status: 'CANCELLED' }));
 
-      await expect(service.commitPaymentCreation(prepared, fakeTx)).rejects.toSatisfy(
+      await expect(service.commitPaymentCreation(prepared)).rejects.toSatisfy(
         (err: unknown) =>
           isHttpError(err) &&
           err.statusCode === HTTP_STATUS.HTTP_409_CONFLICT &&

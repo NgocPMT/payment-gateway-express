@@ -636,5 +636,43 @@ describe('idempotency.middleware', () => {
 
       expect(compensate).toHaveBeenCalledWith(preparedData, dbError);
     });
+
+    it('runs best-effort finalize after runInTransaction commits and ignores finalize errors', async () => {
+      const order: string[] = [];
+      store.runInTransaction = vi.fn(async (fn) => {
+        const result = await fn({} as never);
+        order.push('tx:committed');
+        return result;
+      });
+      const res = createMockResponse({ orderId: 'order-1' });
+      (res.locals as Record<string, unknown>).idempotency = {
+        recordId: 'rec-ext-finalize',
+        store,
+        completedTtlMs: 86_400_000,
+      };
+
+      const result = await executeExternalIdempotent(
+        res as never,
+        HTTP_STATUS.HTTP_201_CREATED,
+        async () => {
+          order.push('prepare');
+          return { lockKey: 'lock:order:1' };
+        },
+        async () => {
+          order.push('commitInTx');
+          return { id: 'pay-1' };
+        },
+        async () => {
+          order.push('compensate');
+        },
+        async () => {
+          order.push('finalize');
+          throw new Error('redis release failed');
+        },
+      );
+
+      expect(result).toEqual({ id: 'pay-1' });
+      expect(order).toEqual(['prepare', 'commitInTx', 'tx:committed', 'finalize']);
+    });
   });
 });
