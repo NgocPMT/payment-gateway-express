@@ -274,6 +274,30 @@ export class PaymentsService {
     return this.mapPaymentDto(payment);
   }
 
+  async findByOrderCode(
+    orderCode: number,
+    executor?: PaymentDbExecutor,
+  ): Promise<PaymentRecord | null> {
+    return executor
+      ? this.repository.findByOrderCode(orderCode, executor)
+      : this.repository.findByOrderCode(orderCode);
+  }
+
+  async lockByOrderCode(
+    orderCode: number,
+    executor: PaymentDbExecutor,
+  ): Promise<PaymentRecord | null> {
+    return this.repository.findByOrderCodeForUpdate(orderCode, executor);
+  }
+
+  async markPaidFromWebhook(
+    paymentId: string,
+    paidAt: Date,
+    executor: PaymentDbExecutor,
+  ): Promise<PaymentRecord | null> {
+    return this.repository.markPaidIfNotPaid(paymentId, paidAt, executor);
+  }
+
   async listPayments(
     userId: string,
     query: ListPaymentsQuery,

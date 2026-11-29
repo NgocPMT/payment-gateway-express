@@ -117,11 +117,13 @@ describe('PaymentsService', () => {
       findById: vi.fn(),
       findByIdForUpdate: vi.fn(),
       findByOrderCode: vi.fn().mockResolvedValue(null),
+      findByOrderCodeForUpdate: vi.fn().mockResolvedValue(null),
       findPendingByOrderId: vi.fn().mockResolvedValue(null),
       findOwnedPaymentMeta: vi.fn(),
       findOwnedById: vi.fn(),
       findManyByUserId: vi.fn(),
       updateStatusIfPending: vi.fn(),
+      markPaidIfNotPaid: vi.fn(),
     };
     mockOrders = {
       getOwnedOrderEntity: vi.fn().mockResolvedValue(buildOrder()),
@@ -767,6 +769,45 @@ describe('PaymentsService', () => {
           err.statusCode === HTTP_STATUS.HTTP_409_CONFLICT &&
           err.message === PAYMENT_ERROR_MESSAGES.NOT_PENDING_TO_CANCEL,
       );
+    });
+  });
+
+  describe('webhook transactional helpers', () => {
+    it('findByOrderCode delegates to repository with optional executor', async () => {
+      const payment = buildPayment();
+      mockRepo.findByOrderCode = vi.fn().mockResolvedValue(payment);
+
+      const result = await service.findByOrderCode(ORDER_CODE, fakeTx);
+
+      expect(mockRepo.findByOrderCode).toHaveBeenCalledWith(ORDER_CODE, fakeTx);
+      expect(result).toEqual(payment);
+    });
+
+    it('lockByOrderCode delegates to findByOrderCodeForUpdate with transaction executor', async () => {
+      const locked = buildPayment();
+      mockRepo.findByOrderCodeForUpdate = vi.fn().mockResolvedValue(locked);
+
+      const result = await service.lockByOrderCode(ORDER_CODE, fakeTx);
+
+      expect(mockRepo.findByOrderCodeForUpdate).toHaveBeenCalledWith(ORDER_CODE, fakeTx);
+      expect(result).toEqual(locked);
+    });
+
+    it('markPaidFromWebhook delegates to repository markPaidIfNotPaid and returns updated record or null', async () => {
+      const paidAt = new Date('2026-11-29T16:00:00.000Z');
+      const paidPayment = buildPayment({ status: 'PAID', paidAt });
+      mockRepo.markPaidIfNotPaid = vi
+        .fn()
+        .mockResolvedValueOnce(paidPayment)
+        .mockResolvedValueOnce(null);
+
+      const updated = await service.markPaidFromWebhook(PAYMENT_ID, paidAt, fakeTx);
+      const alreadyPaid = await service.markPaidFromWebhook(PAYMENT_ID, paidAt, fakeTx);
+
+      expect(mockRepo.markPaidIfNotPaid).toHaveBeenNthCalledWith(1, PAYMENT_ID, paidAt, fakeTx);
+      expect(mockRepo.markPaidIfNotPaid).toHaveBeenNthCalledWith(2, PAYMENT_ID, paidAt, fakeTx);
+      expect(updated).toEqual(paidPayment);
+      expect(alreadyPaid).toBeNull();
     });
   });
 });

@@ -1,0 +1,17 @@
+export const WEBHOOK_CONFIG = {
+  PAYOS_SUCCESS_CODE: '00',
+  PAYOS_TEST_PING_ORDER_CODE: 123,
+  MAX_AMOUNT: 2_147_483_647,
+  REFERENCE_MAX_LENGTH: 255,
+  CODE_MAX_LENGTH: 20,
+} as const;
+
+export const WEBHOOK_ERROR_CODES = {
+  INVALID_WEBHOOK_SIGNATURE: 'INVALID_WEBHOOK_SIGNATURE',
+  WEBHOOK_AMOUNT_MISMATCH: 'WEBHOOK_AMOUNT_MISMATCH',
+} as const;
+
+export const WEBHOOK_ERROR_MESSAGES = {
+  INVALID_SIGNATURE: 'Invalid PayOS webhook signature',
+  AMOUNT_MISMATCH: 'Webhook amount does not match payment amount',
+} as const;
