@@ -5,6 +5,7 @@ import { registerHealthOpenApi } from '../modules/health/health.openapi.js';
 import { registerOrdersOpenApi } from '../modules/orders/orders.openapi.js';
 import { registerPaymentsOpenApi } from '../modules/payments/payments.openapi.js';
 import { registerUsersOpenApi } from '../modules/users/users.openapi.js';
+import { registerWebhooksOpenApi } from '../modules/webhooks/webhooks.openapi.js';
 
 export const registry = new OpenAPIRegistry();
 
@@ -19,3 +20,4 @@ registerAuthOpenApi(registry);
 registerOrdersOpenApi(registry);
 registerPaymentsOpenApi(registry);
 registerUsersOpenApi(registry);
+registerWebhooksOpenApi(registry);
