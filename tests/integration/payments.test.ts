@@ -30,6 +30,7 @@ interface MockStoredPayment {
   amount: number;
   description: string;
   status: string;
+  expiredAt?: number;
 }
 
 describe('Payments API Integration', () => {
@@ -547,8 +548,348 @@ describe('Payments API Integration', () => {
     });
   });
 
+  describe('PATCH /api/v1/payments/:id/sync', () => {
+    it('rejects unauthenticated requests with 401', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments/${randomUUID()}/sync`, {
+        method: 'PATCH',
+      });
+      expect(response.status).toBe(HTTP_STATUS.HTTP_401_UNAUTHORIZED);
+    });
+
+    it('rejects invalid UUID parameter with 400', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments/not-a-uuid/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(response.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+    });
+
+    it('returns 404 for another user payment', async () => {
+      const order = await createOrder(userAToken, 51000, 'Sync ownership order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-own-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const foreignRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userBToken}` },
+      });
+      expect(foreignRes.status).toBe(HTTP_STATUS.HTTP_404_NOT_FOUND);
+    });
+
+    it('syncs EXPIRED MockPayOS status and allows creating a new payment on the same PENDING order', async () => {
+      const order = await createOrder(userAToken, 52000, 'Sync expired order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-exp-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const redis = await requireRedis();
+      const rawStored = await redis.get(`mock:payos:payment:${created.orderCode}`);
+      const stored = JSON.parse(rawStored as string) as MockStoredPayment;
+      expect(stored.status).toBe('PENDING');
+      stored.expiredAt = Math.floor(Date.now() / 1000) - 10;
+      await redis.set(`mock:payos:payment:${created.orderCode}`, JSON.stringify(stored));
+
+      const syncRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const syncBody = await syncRes.text();
+      expect(syncRes.status, syncBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const synced = JSON.parse(syncBody) as PaymentDTO;
+      expect(synced.status).toBe('EXPIRED');
+
+      const [orderRow] = await db.select().from(orders).where(eq(orders.id, order.id));
+      expect(orderRow?.status).toBe('PENDING');
+
+      const retryRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-exp-retry-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const retryBody = await retryRes.text();
+      expect(retryRes.status, retryBody).toBe(HTTP_STATUS.HTTP_201_CREATED);
+      const retried = JSON.parse(retryBody) as PaymentDTO;
+      createdOrderCodes.push(retried.orderCode);
+      expect(retried.id).not.toBe(created.id);
+      expect(retried.orderCode).not.toBe(created.orderCode);
+      expect(retried.status).toBe('PENDING');
+    });
+
+    it('syncs PAID MockPayOS status idempotently, marks order PAID, and rejects retry payment creation with 409', async () => {
+      const order = await createOrder(userAToken, 53000, 'Sync paid order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-paid-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const redis = await requireRedis();
+      const rawStored = await redis.get(`mock:payos:payment:${created.orderCode}`);
+      const stored = JSON.parse(rawStored as string) as MockStoredPayment;
+      stored.status = 'PAID';
+      await redis.set(`mock:payos:payment:${created.orderCode}`, JSON.stringify(stored));
+
+      const firstSync = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const firstBody = await firstSync.text();
+      expect(firstSync.status, firstBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const firstSynced = JSON.parse(firstBody) as PaymentDTO;
+      expect(firstSynced.status).toBe('PAID');
+      expect(firstSynced.paidAt).toBeTruthy();
+
+      const secondSync = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const secondBody = await secondSync.text();
+      expect(secondSync.status, secondBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      expect(JSON.parse(secondBody) as PaymentDTO).toEqual(firstSynced);
+
+      const [updatedOrder] = await db.select().from(orders).where(eq(orders.id, order.id));
+      expect(updatedOrder?.status).toBe('PAID');
+
+      const retryRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-paid-retry-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      expect(retryRes.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const retryPaidBody = (await retryRes.json()) as { message: string };
+      expect(retryPaidBody.message).toBe(PAYMENT_ERROR_MESSAGES.ORDER_NOT_PENDING);
+    });
+  });
+
+  describe('PATCH /api/v1/payments/:id/cancel', () => {
+    it('rejects unauthenticated requests with 401', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments/${randomUUID()}/cancel`, {
+        method: 'PATCH',
+      });
+      expect(response.status).toBe(HTTP_STATUS.HTTP_401_UNAUTHORIZED);
+    });
+
+    it('rejects invalid UUID parameter or invalid reason with 400 and Zod issues', async () => {
+      const invalidIdRes = await fetch(`${baseUrl}/api/v1/payments/not-a-uuid/cancel`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(invalidIdRes.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+
+      for (const invalidBody of [
+        { reason: '   ' },
+        { reason: 'a'.repeat(256) },
+        { reason: 123 },
+      ]) {
+        const res = await fetch(`${baseUrl}/api/v1/payments/${randomUUID()}/cancel`, {
+          method: 'PATCH',
+          headers: {
+            authorization: `Bearer ${userAToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(invalidBody),
+        });
+        expect(res.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+        const json = (await res.json()) as { issues?: unknown[] };
+        expect(Array.isArray(json.issues)).toBe(true);
+      }
+    });
+
+    it('returns 404 for another user payment', async () => {
+      const order = await createOrder(userAToken, 54000, 'Cancel ownership order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-cancel-own-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const foreignRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/cancel`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userBToken}` },
+      });
+      expect(foreignRes.status).toBe(HTTP_STATUS.HTTP_404_NOT_FOUND);
+    });
+
+    it('cancels payment with reason, updates MockPayOS Redis, keeps order PENDING, and allows retry', async () => {
+      const order = await createOrder(userAToken, 55000, 'Cancel with reason order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-cancel-reason-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const cancelRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/cancel`, {
+        method: 'PATCH',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+        },
+        body: JSON.stringify({ reason: 'Customer changed payment method' }),
+      });
+      const cancelBody = await cancelRes.text();
+      expect(cancelRes.status, cancelBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const cancelled = JSON.parse(cancelBody) as PaymentDTO;
+      expect(cancelled.status).toBe('CANCELLED');
+      expect(cancelled.cancelledAt).toBeTruthy();
+
+      const redis = await requireRedis();
+      const rawStored = await redis.get(`mock:payos:payment:${created.orderCode}`);
+      const stored = JSON.parse(rawStored as string) as MockStoredPayment & {
+        cancellationReason: string | null;
+      };
+      expect(stored.status).toBe('CANCELLED');
+      expect(stored.cancellationReason).toBe('Customer changed payment method');
+
+      const [orderRow] = await db.select().from(orders).where(eq(orders.id, order.id));
+      expect(orderRow?.status).toBe('PENDING');
+
+      const retryRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-cancel-retry-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const retryBody = await retryRes.text();
+      expect(retryRes.status, retryBody).toBe(HTTP_STATUS.HTTP_201_CREATED);
+      const retried = JSON.parse(retryBody) as PaymentDTO;
+      createdOrderCodes.push(retried.orderCode);
+      expect(retried.id).not.toBe(created.id);
+    });
+
+    it('cancels payment without request body (optional body defaults to {})', async () => {
+      const order = await createOrder(userAToken, 56000, 'Bodyless cancel order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-cancel-nobody-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const cancelRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/cancel`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const cancelBody = await cancelRes.text();
+      expect(cancelRes.status, cancelBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const cancelled = JSON.parse(cancelBody) as PaymentDTO;
+      expect(cancelled.status).toBe('CANCELLED');
+    });
+
+    it('returns 409 when cancelling already CANCELLED or PAID payment', async () => {
+      const order = await createOrder(userAToken, 57000, 'Double cancel order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-cancel-409-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const firstCancel = await fetch(`${baseUrl}/api/v1/payments/${created.id}/cancel`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(firstCancel.status).toBe(HTTP_STATUS.HTTP_200_OK);
+
+      const secondCancel = await fetch(`${baseUrl}/api/v1/payments/${created.id}/cancel`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(secondCancel.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const secondCancelBody = (await secondCancel.json()) as { message: string };
+      expect(secondCancelBody.message).toBe(PAYMENT_ERROR_MESSAGES.NOT_PENDING_TO_CANCEL);
+
+      const paidOrder = await createOrder(userAToken, 58000, 'Cancel paid order');
+      const createPaidRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-cancel-paid-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: paidOrder.id }),
+      });
+      const createdPaid = JSON.parse(await createPaidRes.text()) as PaymentDTO;
+      createdOrderCodes.push(createdPaid.orderCode);
+
+      const redis = await requireRedis();
+      const rawStored = await redis.get(`mock:payos:payment:${createdPaid.orderCode}`);
+      const stored = JSON.parse(rawStored as string) as MockStoredPayment;
+      stored.status = 'PAID';
+      await redis.set(`mock:payos:payment:${createdPaid.orderCode}`, JSON.stringify(stored));
+
+      await fetch(`${baseUrl}/api/v1/payments/${createdPaid.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+
+      const cancelPaidRes = await fetch(`${baseUrl}/api/v1/payments/${createdPaid.id}/cancel`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(cancelPaidRes.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const cancelPaidBody = (await cancelPaidRes.json()) as { message: string };
+      expect(cancelPaidBody.message).toBe(PAYMENT_ERROR_MESSAGES.ORDER_ALREADY_PAID);
+    });
+  });
+
   describe('OpenAPI Contract', () => {
-    it('exposes core payments paths and PaginatedPaymentsResponse schema in /openapi.json', async () => {
+    it('exposes all payments paths and PaginatedPaymentsResponse schema in /openapi.json', async () => {
       const response = await fetch(`${baseUrl}/openapi.json`);
       expect(response.status).toBe(HTTP_STATUS.HTTP_200_OK);
 
@@ -565,6 +906,8 @@ describe('Payments API Integration', () => {
 
       expect(doc.paths['/api/v1/payments']).toBeDefined();
       expect(doc.paths['/api/v1/payments/{id}']).toBeDefined();
+      expect(doc.paths['/api/v1/payments/{id}/sync']).toBeDefined();
+      expect(doc.paths['/api/v1/payments/{id}/cancel']).toBeDefined();
       expect(
         doc.components?.schemas?.PaginatedPaymentsResponse?.properties?.pagination,
       ).toBeDefined();
