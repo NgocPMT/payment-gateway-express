@@ -30,6 +30,7 @@ import type {
 } from './payments.schemas.js';
 
 const PG_UNIQUE_VIOLATION_CODE = '23505';
+const PENDING_PAYMENT_UNIQUE_INDEX = 'payments_one_pending_per_order_idx';
 const RELEASE_LOCK_LUA = `
 if redis.call('get', KEYS[1]) == ARGV[1] then
   return redis.call('del', KEYS[1])
@@ -76,12 +77,24 @@ function generateOrderCode(): number {
   return Date.now() * PAYMENT_CONFIG.ORDER_CODE_RANDOM_RANGE + randomSuffix;
 }
 
-function isPgUniqueViolation(error: unknown): boolean {
+function getPgUniqueViolationConstraint(error: unknown): string | null | undefined {
   if (typeof error !== 'object' || error === null) {
-    return false;
+    return undefined;
   }
-  const pgCode = (error as { code?: unknown }).code;
-  return pgCode === PG_UNIQUE_VIOLATION_CODE;
+
+  const candidate = error as { code?: unknown; constraint?: unknown; cause?: unknown };
+  if (candidate.code === PG_UNIQUE_VIOLATION_CODE) {
+    return typeof candidate.constraint === 'string' ? candidate.constraint : null;
+  }
+
+  if (typeof candidate.cause === 'object' && candidate.cause !== null) {
+    const cause = candidate.cause as { code?: unknown; constraint?: unknown };
+    if (cause.code === PG_UNIQUE_VIOLATION_CODE) {
+      return typeof cause.constraint === 'string' ? cause.constraint : null;
+    }
+  }
+
+  return undefined;
 }
 
 export class PaymentsService {
@@ -146,9 +159,9 @@ export class PaymentsService {
       input.expiresInSeconds ?? PAYMENT_CONFIG.DEFAULT_EXPIRES_IN_SECONDS;
     const expiredAtSeconds = Math.floor(Date.now() / TIME_MS.ONE_SECOND) + expiresInSeconds;
     const expiresAt = new Date(expiredAtSeconds * TIME_MS.ONE_SECOND);
-    const orderCode = generateOrderCode();
 
     try {
+      const orderCode = await this.allocateUniqueOrderCode();
       const payosLink = await this.getPayos().createPaymentLink({
         orderCode,
         amount: order.amount,
@@ -208,10 +221,17 @@ export class PaymentsService {
         );
         return this.mapPaymentDto(payment);
       } catch (error) {
-        if (isPgUniqueViolation(error)) {
+        const uniqueConstraint = getPgUniqueViolationConstraint(error);
+        if (uniqueConstraint !== undefined) {
+          if (uniqueConstraint === PENDING_PAYMENT_UNIQUE_INDEX) {
+            throw createHttpError(
+              HTTP_STATUS.HTTP_409_CONFLICT,
+              PAYMENT_ERROR_MESSAGES.ACTIVE_PAYMENT_EXISTS,
+            );
+          }
           throw createHttpError(
-            HTTP_STATUS.HTTP_409_CONFLICT,
-            PAYMENT_ERROR_MESSAGES.ACTIVE_PAYMENT_EXISTS,
+            HTTP_STATUS.HTTP_500_INTERNAL_SERVER_ERROR,
+            PAYMENT_ERROR_MESSAGES.CREATE_FAILED,
           );
         }
         throw error;
@@ -425,6 +445,21 @@ export class PaymentsService {
     }
 
     return updated ?? payment;
+  }
+
+  private async allocateUniqueOrderCode(): Promise<number> {
+    for (let attempt = 0; attempt < PAYMENT_CONFIG.ORDER_CODE_MAX_ATTEMPTS; attempt += 1) {
+      const candidate = generateOrderCode();
+      const existing = await this.repository.findByOrderCode(candidate);
+      if (!existing) {
+        return candidate;
+      }
+    }
+
+    throw createHttpError(
+      HTTP_STATUS.HTTP_500_INTERNAL_SERVER_ERROR,
+      PAYMENT_ERROR_MESSAGES.CREATE_FAILED,
+    );
   }
 
   private async tryAcquireOrderLock(
