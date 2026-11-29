@@ -30,6 +30,7 @@ interface MockStoredPayment {
   amount: number;
   description: string;
   status: string;
+  expiredAt?: number;
 }
 
 describe('Payments API Integration', () => {
@@ -601,7 +602,8 @@ describe('Payments API Integration', () => {
       const redis = await requireRedis();
       const rawStored = await redis.get(`mock:payos:payment:${created.orderCode}`);
       const stored = JSON.parse(rawStored as string) as MockStoredPayment;
-      stored.status = 'EXPIRED';
+      expect(stored.status).toBe('PENDING');
+      stored.expiredAt = Math.floor(Date.now() / 1000) - 10;
       await redis.set(`mock:payos:payment:${created.orderCode}`, JSON.stringify(stored));
 
       const syncRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
@@ -612,6 +614,9 @@ describe('Payments API Integration', () => {
       expect(syncRes.status, syncBody).toBe(HTTP_STATUS.HTTP_200_OK);
       const synced = JSON.parse(syncBody) as PaymentDTO;
       expect(synced.status).toBe('EXPIRED');
+
+      const [orderRow] = await db.select().from(orders).where(eq(orders.id, order.id));
+      expect(orderRow?.status).toBe('PENDING');
 
       const retryRes = await fetch(`${baseUrl}/api/v1/payments`, {
         method: 'POST',
@@ -627,6 +632,7 @@ describe('Payments API Integration', () => {
       const retried = JSON.parse(retryBody) as PaymentDTO;
       createdOrderCodes.push(retried.orderCode);
       expect(retried.id).not.toBe(created.id);
+      expect(retried.orderCode).not.toBe(created.orderCode);
       expect(retried.status).toBe('PENDING');
     });
 
@@ -681,6 +687,8 @@ describe('Payments API Integration', () => {
         body: JSON.stringify({ orderId: order.id }),
       });
       expect(retryRes.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const retryPaidBody = (await retryRes.json()) as { message: string };
+      expect(retryPaidBody.message).toBe(PAYMENT_ERROR_MESSAGES.ORDER_NOT_PENDING);
     });
   });
 
@@ -692,24 +700,30 @@ describe('Payments API Integration', () => {
       expect(response.status).toBe(HTTP_STATUS.HTTP_401_UNAUTHORIZED);
     });
 
-    it('rejects invalid UUID parameter or blank reason with 400 and Zod issues', async () => {
+    it('rejects invalid UUID parameter or invalid reason with 400 and Zod issues', async () => {
       const invalidIdRes = await fetch(`${baseUrl}/api/v1/payments/not-a-uuid/cancel`, {
         method: 'PATCH',
         headers: { authorization: `Bearer ${userAToken}` },
       });
       expect(invalidIdRes.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
 
-      const blankReasonRes = await fetch(`${baseUrl}/api/v1/payments/${randomUUID()}/cancel`, {
-        method: 'PATCH',
-        headers: {
-          authorization: `Bearer ${userAToken}`,
-          'content-type': 'application/json',
-        },
-        body: JSON.stringify({ reason: '   ' }),
-      });
-      expect(blankReasonRes.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
-      const blankReasonJson = (await blankReasonRes.json()) as { issues?: unknown[] };
-      expect(Array.isArray(blankReasonJson.issues)).toBe(true);
+      for (const invalidBody of [
+        { reason: '   ' },
+        { reason: 'a'.repeat(256) },
+        { reason: 123 },
+      ]) {
+        const res = await fetch(`${baseUrl}/api/v1/payments/${randomUUID()}/cancel`, {
+          method: 'PATCH',
+          headers: {
+            authorization: `Bearer ${userAToken}`,
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify(invalidBody),
+        });
+        expect(res.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+        const json = (await res.json()) as { issues?: unknown[] };
+        expect(Array.isArray(json.issues)).toBe(true);
+      }
     });
 
     it('returns 404 for another user payment', async () => {
@@ -837,6 +851,8 @@ describe('Payments API Integration', () => {
         headers: { authorization: `Bearer ${userAToken}` },
       });
       expect(secondCancel.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const secondCancelBody = (await secondCancel.json()) as { message: string };
+      expect(secondCancelBody.message).toBe(PAYMENT_ERROR_MESSAGES.NOT_PENDING_TO_CANCEL);
 
       const paidOrder = await createOrder(userAToken, 58000, 'Cancel paid order');
       const createPaidRes = await fetch(`${baseUrl}/api/v1/payments`, {
@@ -867,6 +883,8 @@ describe('Payments API Integration', () => {
         headers: { authorization: `Bearer ${userAToken}` },
       });
       expect(cancelPaidRes.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const cancelPaidBody = (await cancelPaidRes.json()) as { message: string };
+      expect(cancelPaidBody.message).toBe(PAYMENT_ERROR_MESSAGES.ORDER_ALREADY_PAID);
     });
   });
 
