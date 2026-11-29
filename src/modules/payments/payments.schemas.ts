@@ -71,7 +71,7 @@ export type PaymentDTO = z.infer<typeof paymentDtoSchema>;
 
 export const paginatedPaymentsResponseSchema = z.object({
   items: z.array(paymentDtoSchema),
-  meta: paginationMetaSchema,
+  pagination: paginationMetaSchema,
 });
 
 export type PaginatedPaymentsResponse = z.infer<typeof paginatedPaymentsResponseSchema>;

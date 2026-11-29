@@ -3,7 +3,12 @@ import { z } from 'zod';
 
 import { IDEMPOTENCY_KEY_MAX_LENGTH } from '../../middleware/idempotency.middleware.js';
 import { HTTP_STATUS } from '../../shared/constants/http-status.js';
-import { createPaymentSchema, paymentDtoSchema } from './payments.schemas.js';
+import {
+  createPaymentSchema,
+  listPaymentsQuerySchema,
+  paginatedPaymentsResponseSchema,
+  paymentDtoSchema,
+} from './payments.schemas.js';
 
 const idempotencyHeaderSchema = z.object({
   'Idempotency-Key': z.string().min(1).max(IDEMPOTENCY_KEY_MAX_LENGTH).openapi({
@@ -18,6 +23,10 @@ export function registerPaymentsOpenApi(registry: OpenAPIRegistry): void {
     createPaymentSchema,
   );
   const registeredPaymentDto = registry.register('PaymentDTO', paymentDtoSchema);
+  const registeredPaginatedPaymentsResponse = registry.register(
+    'PaginatedPaymentsResponse',
+    paginatedPaymentsResponseSchema,
+  );
 
   registry.registerPath({
     method: 'post',
@@ -59,6 +68,33 @@ export function registerPaymentsOpenApi(registry: OpenAPIRegistry): void {
       },
       [HTTP_STATUS.HTTP_422_UNPROCESSABLE_ENTITY]: {
         description: 'Idempotency-Key reused with a different request payload',
+      },
+    },
+  });
+
+  registry.registerPath({
+    method: 'get',
+    path: '/api/v1/payments',
+    tags: ['Payments'],
+    summary: 'List authenticated user payments',
+    security: [{ bearerAuth: [] }],
+    request: {
+      query: listPaymentsQuerySchema,
+    },
+    responses: {
+      [HTTP_STATUS.HTTP_200_OK]: {
+        description: 'Paginated list of user payments',
+        content: {
+          'application/json': {
+            schema: registeredPaginatedPaymentsResponse,
+          },
+        },
+      },
+      [HTTP_STATUS.HTTP_400_BAD_REQUEST]: {
+        description: 'Invalid pagination or filter query parameters',
+      },
+      [HTTP_STATUS.HTTP_401_UNAUTHORIZED]: {
+        description: 'Authentication required',
       },
     },
   });

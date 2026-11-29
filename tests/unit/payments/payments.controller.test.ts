@@ -3,7 +3,10 @@ import { describe, expect, it, vi } from 'vitest';
 
 import * as idempotencyMiddleware from '../../../src/middleware/idempotency.middleware.js';
 import { PaymentsController } from '../../../src/modules/payments/payments.controller.js';
-import type { PaymentDTO } from '../../../src/modules/payments/payments.schemas.js';
+import type {
+  PaginatedPaymentsResponse,
+  PaymentDTO,
+} from '../../../src/modules/payments/payments.schemas.js';
 import type {
   PaymentsService,
   PreparedPaymentCreation,
@@ -143,5 +146,26 @@ describe('PaymentsController', () => {
     expect(next).toHaveBeenCalledWith(
       expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
     );
+  });
+
+  it('listPayments delegates validated query and returns 200', async () => {
+    const paginated: PaginatedPaymentsResponse = {
+      items: [createPaymentDtoFixture()],
+      pagination: { page: 1, limit: 20, total: 1, totalPages: 1 },
+    };
+    const listPayments = vi.fn().mockResolvedValue(paginated);
+    const controller = new PaymentsController({ listPayments } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const query = { page: 1, limit: 20, status: 'PENDING' as const };
+    const res = createMockResponse({ query });
+    const next = vi.fn() as NextFunction;
+
+    await controller.listPayments(req, res, next);
+
+    expect(listPayments).toHaveBeenCalledWith('user-1', query);
+    expect(res.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_200_OK);
+    expect(res.json).toHaveBeenCalledWith(paginated);
+    expect(next).not.toHaveBeenCalled();
   });
 });

@@ -16,7 +16,10 @@ import {
 } from '../../src/models/index.js';
 import { authService } from '../../src/modules/auth/auth.service.js';
 import type { OrderDTO } from '../../src/modules/orders/orders.schemas.js';
-import type { PaymentDTO } from '../../src/modules/payments/payments.schemas.js';
+import type {
+  PaginatedPaymentsResponse,
+  PaymentDTO,
+} from '../../src/modules/payments/payments.schemas.js';
 import { HTTP_STATUS } from '../../src/shared/constants/http-status.js';
 
 interface MockStoredPayment {
@@ -25,16 +28,6 @@ interface MockStoredPayment {
   amount: number;
   description: string;
   status: string;
-}
-
-interface ListPaymentsTestResponse {
-  items: PaymentDTO[];
-  pagination: {
-    page: number;
-    limit: number;
-    total: number;
-    totalPages: number;
-  };
 }
 
 describe('Payments API Integration', () => {
@@ -347,7 +340,7 @@ describe('Payments API Integration', () => {
       const listBody = await listResponse.text();
       expect(listResponse.status, listBody).toBe(HTTP_STATUS.HTTP_200_OK);
 
-      const listData = JSON.parse(listBody) as ListPaymentsTestResponse;
+      const listData = JSON.parse(listBody) as PaginatedPaymentsResponse;
       expect(listData.pagination.page).toBe(1);
       expect(listData.pagination.limit).toBe(10);
       expect(listData.pagination.total).toBeGreaterThanOrEqual(2);
@@ -364,7 +357,7 @@ describe('Payments API Integration', () => {
       );
       const byOrderBody = await byOrderResponse.text();
       expect(byOrderResponse.status, byOrderBody).toBe(HTTP_STATUS.HTTP_200_OK);
-      const byOrderData = JSON.parse(byOrderBody) as ListPaymentsTestResponse;
+      const byOrderData = JSON.parse(byOrderBody) as PaginatedPaymentsResponse;
       expect(byOrderData.items).toHaveLength(1);
       expect(byOrderData.items[0]?.id).toBe(paymentA1.id);
 
@@ -378,7 +371,7 @@ describe('Payments API Integration', () => {
       });
       const outOfRangeBody = await outOfRangePage.text();
       expect(outOfRangePage.status, outOfRangeBody).toBe(HTTP_STATUS.HTTP_200_OK);
-      const outOfRangeData = JSON.parse(outOfRangeBody) as ListPaymentsTestResponse;
+      const outOfRangeData = JSON.parse(outOfRangeBody) as PaginatedPaymentsResponse;
       expect(outOfRangeData.items).toEqual([]);
       expect(outOfRangeData.pagination.page).toBe(99);
     });
