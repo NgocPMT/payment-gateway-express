@@ -2,22 +2,29 @@ import { z } from 'zod';
 
 import { WEBHOOK_CONFIG } from './webhooks.constants.js';
 
+function nonBlankString(maxLength?: number): z.ZodString {
+  const base = maxLength !== undefined ? z.string().max(maxLength) : z.string();
+  return base.refine((value) => value.trim().length > 0, {
+    message: 'String must not be empty',
+  });
+}
+
 /**
  * PayOS webhook `data` object schema.
- * Uses `.passthrough()` so any additional fields sent by PayOS remain intact
- * for HMAC-SHA256 signature verification over sorted `data` keys.
+ * Uses `.passthrough()` and non-mutating whitespace checks so signed values and
+ * any additional fields sent by PayOS remain intact for HMAC-SHA256 verification.
  */
 export const payosWebhookDataSchema = z
   .object({
     orderCode: z.number().int().positive(),
-    amount: z.number().int().nonnegative(),
+    amount: z.number().int().nonnegative().max(WEBHOOK_CONFIG.MAX_AMOUNT),
     description: z.string(),
     accountNumber: z.string(),
-    reference: z.string().trim().min(1).max(WEBHOOK_CONFIG.REFERENCE_MAX_LENGTH),
-    transactionDateTime: z.string().trim().min(1),
-    currency: z.string().trim().min(1),
-    paymentLinkId: z.string().trim().min(1),
-    code: z.string().trim().min(1).max(WEBHOOK_CONFIG.CODE_MAX_LENGTH),
+    reference: nonBlankString(WEBHOOK_CONFIG.REFERENCE_MAX_LENGTH),
+    transactionDateTime: nonBlankString(),
+    currency: nonBlankString(),
+    paymentLinkId: nonBlankString(),
+    code: nonBlankString(WEBHOOK_CONFIG.CODE_MAX_LENGTH),
     desc: z.string(),
     counterAccountBankId: z.string().nullish(),
     counterAccountBankName: z.string().nullish(),
@@ -26,26 +33,21 @@ export const payosWebhookDataSchema = z
     virtualAccountName: z.string().nullish(),
     virtualAccountNumber: z.string().nullish(),
   })
-  .passthrough()
-  .openapi('PayosWebhookData');
+  .passthrough();
 
-export const payosWebhookSchema = z
-  .object({
-    code: z.string().trim().min(1),
-    desc: z.string(),
-    success: z.boolean(),
-    data: payosWebhookDataSchema,
-    signature: z.string().trim().min(1),
-  })
-  .openapi('PayosWebhookPayload');
+export const payosWebhookSchema = z.object({
+  code: nonBlankString(),
+  desc: z.string(),
+  success: z.boolean(),
+  data: payosWebhookDataSchema,
+  signature: nonBlankString(),
+});
 
-export const payosWebhookResponseSchema = z
-  .object({
-    received: z.boolean(),
-    duplicate: z.boolean(),
-    ignored: z.boolean(),
-  })
-  .openapi('PayosWebhookResponse');
+export const payosWebhookResponseSchema = z.object({
+  received: z.boolean(),
+  duplicate: z.boolean(),
+  ignored: z.boolean(),
+});
 
 export type PayosWebhookDataPayload = z.infer<typeof payosWebhookDataSchema>;
 export type PayosWebhookPayload = z.infer<typeof payosWebhookSchema>;

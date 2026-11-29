@@ -89,6 +89,42 @@ describe('webhooks.schemas', () => {
       expect(payosWebhookSchema.safeParse(longCode).success).toBe(false);
     });
 
+    it('accepts amount 0, orderCode 123 ping, and omitted optional account fields', () => {
+      const payload = buildValidWebhookPayload();
+      const data = payload.data as Record<string, unknown>;
+      data.orderCode = 123;
+      data.amount = 0;
+      delete data.counterAccountBankId;
+      delete data.counterAccountBankName;
+      delete data.counterAccountName;
+      delete data.counterAccountNumber;
+      delete data.virtualAccountName;
+      delete data.virtualAccountNumber;
+
+      const result = payosWebhookSchema.safeParse(payload);
+
+      expect(result.success).toBe(true);
+    });
+
+    it('preserves raw whitespace in data fields for HMAC verification while rejecting blank values', () => {
+      const payload = buildValidWebhookPayload();
+      (payload.data as Record<string, unknown>).reference = ' TF-RAW-1 ';
+
+      const result = payosWebhookSchema.safeParse(payload);
+
+      expect(result.success).toBe(true);
+      if (result.success) {
+        expect(result.data.data.reference).toBe(' TF-RAW-1 ');
+      }
+    });
+
+    it('rejects amount exceeding PostgreSQL int4 max', () => {
+      const payload = buildValidWebhookPayload();
+      (payload.data as Record<string, unknown>).amount = 2_147_483_648;
+
+      expect(payosWebhookSchema.safeParse(payload).success).toBe(false);
+    });
+
     it('rejects missing signature or non-boolean success', () => {
       const missingSignature = buildValidWebhookPayload();
       delete missingSignature.signature;
