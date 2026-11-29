@@ -24,9 +24,44 @@ import {
 import { HTTP_STATUS } from '../../../src/shared/constants/http-status.js';
 import { isHttpError } from '../../../src/shared/errors/http-error.js';
 
+const USER_ID = '018f6e72-23b0-7e28-9f20-b42e77b4a1a3';
 const ORDER_ID = '018f6e72-5555-7e28-9f20-b42e77b4a1b4';
 const PAYMENT_ID = '018f6e72-7777-7e28-9f20-b42e77b4a1c6';
 const ORDER_CODE = 1732690000123;
+
+function buildOrder(overrides: Partial<OrderRecord> = {}): OrderRecord {
+  const now = new Date('2026-11-29T00:00:00.000Z');
+  return {
+    id: ORDER_ID,
+    userId: USER_ID,
+    amount: 150000,
+    description: 'Order #1001',
+    status: 'PENDING',
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
+
+function buildPayment(overrides: Partial<PaymentRecord> = {}): PaymentRecord {
+  const now = new Date('2026-11-29T00:00:00.000Z');
+  return {
+    id: PAYMENT_ID,
+    orderId: ORDER_ID,
+    orderCode: ORDER_CODE,
+    paymentLinkId: 'mock-pl-1',
+    checkoutUrl: 'https://pay.payos.vn/web/mock-pl-1',
+    qrCode: '000201010212',
+    amount: 150000,
+    status: 'PENDING',
+    expiresAt: new Date(Date.now() + 900_000),
+    paidAt: null,
+    cancelledAt: null,
+    createdAt: now,
+    updatedAt: now,
+    ...overrides,
+  };
+}
 
 function buildWebhookPayload(
   overrides: Partial<PayosWebhookPayload> = {},
@@ -223,8 +258,56 @@ describe('WebhooksService', () => {
     expect(warnSpy).toHaveBeenCalledTimes(1);
     expect(mockOrders.lockOrderById).not.toHaveBeenCalled();
   });
-});
 
-// Unused type imports guard for upcoming tests
-export type { OrderRecord, PaymentRecord };
-export { ORDER_ID, PAYMENT_ID };
+  it('locks order before locking payment and persists non-success webhook (success: false, amount: 0) without mutating state', async () => {
+    const callOrder: string[] = [];
+    const payment = buildPayment({ amount: 150000, status: 'PENDING' });
+    const order = buildOrder({ amount: 150000, status: 'PENDING' });
+
+    mockRepository.insertIfNew.mockResolvedValue(buildWebhookEvent({ amount: 0, code: '00' }));
+    mockPayments.findByOrderCode.mockResolvedValue(payment);
+    mockOrders.lockOrderById.mockImplementation(async () => {
+      callOrder.push('orders');
+      return order;
+    });
+    mockPayments.lockByOrderCode.mockImplementation(async () => {
+      callOrder.push('payments');
+      return payment;
+    });
+
+    const payload = buildWebhookPayload({ success: false }, { amount: 0 });
+    const result = await service.handlePayosWebhook(payload);
+
+    expect(result).toEqual({
+      received: true,
+      duplicate: false,
+      ignored: false,
+    });
+    expect(callOrder).toEqual(['orders', 'payments']);
+    expect(mockOrders.lockOrderById).toHaveBeenCalledWith(ORDER_ID, mockTx);
+    expect(mockPayments.lockByOrderCode).toHaveBeenCalledWith(ORDER_CODE, mockTx);
+    expect(mockPayments.markPaidFromWebhook).not.toHaveBeenCalled();
+    expect(mockOrders.markOrderPaidIfPending).not.toHaveBeenCalled();
+  });
+
+  it('persists non-success webhook when success is true but data.code is not 00 without mutating state', async () => {
+    const payment = buildPayment({ amount: 150000, status: 'PENDING' });
+    const order = buildOrder({ amount: 150000, status: 'PENDING' });
+
+    mockRepository.insertIfNew.mockResolvedValue(buildWebhookEvent({ code: '01' }));
+    mockPayments.findByOrderCode.mockResolvedValue(payment);
+    mockOrders.lockOrderById.mockResolvedValue(order);
+    mockPayments.lockByOrderCode.mockResolvedValue(payment);
+
+    const payload = buildWebhookPayload({ success: true }, { code: '01', amount: 150000 });
+    const result = await service.handlePayosWebhook(payload);
+
+    expect(result).toEqual({
+      received: true,
+      duplicate: false,
+      ignored: false,
+    });
+    expect(mockPayments.markPaidFromWebhook).not.toHaveBeenCalled();
+    expect(mockOrders.markOrderPaidIfPending).not.toHaveBeenCalled();
+  });
+});
