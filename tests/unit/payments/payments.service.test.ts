@@ -116,6 +116,7 @@ describe('PaymentsService', () => {
       createPayment: vi.fn(),
       findById: vi.fn(),
       findByIdForUpdate: vi.fn(),
+      findByOrderCode: vi.fn().mockResolvedValue(null),
       findPendingByOrderId: vi.fn().mockResolvedValue(null),
       findOwnedPaymentMeta: vi.fn(),
       findOwnedById: vi.fn(),
@@ -331,9 +332,12 @@ describe('PaymentsService', () => {
       );
     });
 
-    it('maps PostgreSQL 23505 unique violation in commitPaymentCreation to 409 and releases lock', async () => {
+    it('maps PostgreSQL 23505 on payments_one_pending_per_order_idx to 409 and releases lock', async () => {
       const prepared = await service.preparePaymentCreation(USER_ID, { orderId: ORDER_ID });
-      const pgUniqueError = Object.assign(new Error('duplicate key'), { code: '23505' });
+      const pgUniqueError = Object.assign(new Error('duplicate key'), {
+        code: '23505',
+        constraint: 'payments_one_pending_per_order_idx',
+      });
       mockRepo.createPayment = vi.fn().mockRejectedValue(pgUniqueError);
 
       await expect(service.commitPaymentCreation(prepared, fakeTx)).rejects.toSatisfy(
@@ -343,6 +347,53 @@ describe('PaymentsService', () => {
           err.message === PAYMENT_ERROR_MESSAGES.ACTIVE_PAYMENT_EXISTS,
       );
 
+      expect(mockRedis.eval).toHaveBeenCalledTimes(1);
+    });
+
+    it('maps PostgreSQL 23505 on non-pending-order constraint (e.g. orderCode) to 500 CREATE_FAILED', async () => {
+      const prepared = await service.preparePaymentCreation(USER_ID, { orderId: ORDER_ID });
+      const pgOrderCodeError = Object.assign(new Error('duplicate orderCode'), {
+        code: '23505',
+        constraint: 'payments_order_code_unique',
+      });
+      mockRepo.createPayment = vi.fn().mockRejectedValue(pgOrderCodeError);
+
+      await expect(service.commitPaymentCreation(prepared, fakeTx)).rejects.toSatisfy(
+        (err: unknown) =>
+          isHttpError(err) &&
+          err.statusCode === HTTP_STATUS.HTTP_500_INTERNAL_SERVER_ERROR &&
+          err.message === PAYMENT_ERROR_MESSAGES.CREATE_FAILED,
+      );
+    });
+
+    it('retries orderCode generation up to ORDER_CODE_MAX_ATTEMPTS and throws 500 when exhausted', async () => {
+      mockRepo.findByOrderCode = vi
+        .fn()
+        .mockResolvedValueOnce(buildPayment())
+        .mockResolvedValueOnce(buildPayment())
+        .mockResolvedValueOnce(null);
+
+      await service.preparePaymentCreation(USER_ID, { orderId: ORDER_ID });
+      expect(mockRepo.findByOrderCode).toHaveBeenCalledTimes(3);
+      expect(mockPayos.createPaymentLink).toHaveBeenCalledTimes(1);
+
+      vi.clearAllMocks();
+      mockOrders.getOwnedOrderEntity = vi.fn().mockResolvedValue(buildOrder());
+      mockRepo.findPendingByOrderId = vi.fn().mockResolvedValue(null);
+      mockRedis.set = vi.fn().mockResolvedValue('OK');
+      mockRepo.findByOrderCode = vi.fn().mockResolvedValue(buildPayment());
+
+      await expect(
+        service.preparePaymentCreation(USER_ID, { orderId: ORDER_ID }),
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          isHttpError(err) &&
+          err.statusCode === HTTP_STATUS.HTTP_500_INTERNAL_SERVER_ERROR &&
+          err.message === PAYMENT_ERROR_MESSAGES.CREATE_FAILED,
+      );
+
+      expect(mockRepo.findByOrderCode).toHaveBeenCalledTimes(PAYMENT_CONFIG.ORDER_CODE_MAX_ATTEMPTS);
+      expect(mockPayos.createPaymentLink).not.toHaveBeenCalled();
       expect(mockRedis.eval).toHaveBeenCalledTimes(1);
     });
 
