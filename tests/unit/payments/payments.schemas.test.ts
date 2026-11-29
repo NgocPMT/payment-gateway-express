@@ -103,7 +103,8 @@ describe('payments.schemas', () => {
   });
 
   describe('cancelPaymentSchema', () => {
-    it('accepts empty object and trims valid reason', () => {
+    it('accepts omitted body, empty object, and trims valid reason', () => {
+      expect(cancelPaymentSchema.parse(undefined)).toEqual({});
       expect(cancelPaymentSchema.parse({})).toEqual({});
       expect(cancelPaymentSchema.parse({ reason: '  Changed mind  ' })).toEqual({
         reason: 'Changed mind',
