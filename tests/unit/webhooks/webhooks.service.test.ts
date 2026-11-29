@@ -310,4 +310,140 @@ describe('WebhooksService', () => {
     expect(mockPayments.markPaidFromWebhook).not.toHaveBeenCalled();
     expect(mockOrders.markOrderPaidIfPending).not.toHaveBeenCalled();
   });
+
+  it('throws 400 WEBHOOK_AMOUNT_MISMATCH when PAID webhook amount differs from locked payment amount', async () => {
+    const payment = buildPayment({ amount: 150000, status: 'PENDING' });
+    const order = buildOrder({ amount: 150000, status: 'PENDING' });
+
+    mockRepository.insertIfNew.mockResolvedValue(buildWebhookEvent({ amount: 99000 }));
+    mockPayments.findByOrderCode.mockResolvedValue(payment);
+    mockOrders.lockOrderById.mockResolvedValue(order);
+    mockPayments.lockByOrderCode.mockResolvedValue(payment);
+
+    const payload = buildWebhookPayload({}, { amount: 99000 });
+
+    await expect(service.handlePayosWebhook(payload)).rejects.toSatisfy((error: unknown) => {
+      return (
+        isHttpError(error) &&
+        error.statusCode === HTTP_STATUS.HTTP_400_BAD_REQUEST &&
+        error.code === WEBHOOK_ERROR_CODES.WEBHOOK_AMOUNT_MISMATCH &&
+        error.message === WEBHOOK_ERROR_MESSAGES.AMOUNT_MISMATCH
+      );
+    });
+
+    expect(mockPayments.markPaidFromWebhook).not.toHaveBeenCalled();
+    expect(mockOrders.markOrderPaidIfPending).not.toHaveBeenCalled();
+  });
+
+  it('returns ignored: true and preserves paidAt when payment is already PAID', async () => {
+    const existingPaidAt = new Date('2026-11-29T07:00:00.000Z');
+    const payment = buildPayment({
+      amount: 150000,
+      status: 'PAID',
+      paidAt: existingPaidAt,
+    });
+    const order = buildOrder({ amount: 150000, status: 'PAID' });
+
+    mockRepository.insertIfNew.mockResolvedValue(buildWebhookEvent());
+    mockPayments.findByOrderCode.mockResolvedValue(payment);
+    mockOrders.lockOrderById.mockResolvedValue(order);
+    mockPayments.lockByOrderCode.mockResolvedValue(payment);
+
+    const result = await service.handlePayosWebhook(buildWebhookPayload());
+
+    expect(result).toEqual({
+      received: true,
+      duplicate: false,
+      ignored: true,
+    });
+    expect(mockPayments.markPaidFromWebhook).not.toHaveBeenCalled();
+    expect(mockOrders.markOrderPaidIfPending).not.toHaveBeenCalled();
+  });
+
+  it('transitions PENDING payment and PENDING order to PAID on valid PAID webhook', async () => {
+    const payment = buildPayment({ amount: 150000, status: 'PENDING' });
+    const order = buildOrder({ amount: 150000, status: 'PENDING' });
+
+    mockRepository.insertIfNew.mockResolvedValue(buildWebhookEvent());
+    mockPayments.findByOrderCode.mockResolvedValue(payment);
+    mockOrders.lockOrderById.mockResolvedValue(order);
+    mockPayments.lockByOrderCode.mockResolvedValue(payment);
+    mockPayments.markPaidFromWebhook.mockResolvedValue(
+      buildPayment({ status: 'PAID', paidAt: new Date() }),
+    );
+    mockOrders.markOrderPaidIfPending.mockResolvedValue(buildOrder({ status: 'PAID' }));
+
+    const result = await service.handlePayosWebhook(buildWebhookPayload());
+
+    expect(result).toEqual({
+      received: true,
+      duplicate: false,
+      ignored: false,
+    });
+    expect(mockPayments.markPaidFromWebhook).toHaveBeenCalledWith(
+      PAYMENT_ID,
+      expect.any(Date),
+      mockTx,
+    );
+    expect(mockOrders.markOrderPaidIfPending).toHaveBeenCalledWith(ORDER_ID, mockTx);
+  });
+
+  it.each(['CANCELLED', 'EXPIRED'] as const)(
+    'recovers %s payment to PAID on late PAID webhook and logs warning',
+    async (lateStatus) => {
+      const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      const payment = buildPayment({ amount: 150000, status: lateStatus });
+      const order = buildOrder({ amount: 150000, status: 'PENDING' });
+
+      mockRepository.insertIfNew.mockResolvedValue(buildWebhookEvent());
+      mockPayments.findByOrderCode.mockResolvedValue(payment);
+      mockOrders.lockOrderById.mockResolvedValue(order);
+      mockPayments.lockByOrderCode.mockResolvedValue(payment);
+      mockPayments.markPaidFromWebhook.mockResolvedValue(
+        buildPayment({ status: 'PAID', paidAt: new Date() }),
+      );
+      mockOrders.markOrderPaidIfPending.mockResolvedValue(buildOrder({ status: 'PAID' }));
+
+      const result = await service.handlePayosWebhook(buildWebhookPayload());
+
+      expect(result).toEqual({
+        received: true,
+        duplicate: false,
+        ignored: false,
+      });
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+      expect(mockPayments.markPaidFromWebhook).toHaveBeenCalledWith(
+        PAYMENT_ID,
+        expect.any(Date),
+        mockTx,
+      );
+      expect(mockOrders.markOrderPaidIfPending).toHaveBeenCalledWith(ORDER_ID, mockTx);
+    },
+  );
+
+  it('logs warning when order was already PAID via another payment and keeps both PAID', async () => {
+    const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    const payment = buildPayment({ amount: 150000, status: 'CANCELLED' });
+    const order = buildOrder({ amount: 150000, status: 'PAID' });
+
+    mockRepository.insertIfNew.mockResolvedValue(buildWebhookEvent());
+    mockPayments.findByOrderCode.mockResolvedValue(payment);
+    mockOrders.lockOrderById.mockResolvedValue(order);
+    mockPayments.lockByOrderCode.mockResolvedValue(payment);
+    mockPayments.markPaidFromWebhook.mockResolvedValue(
+      buildPayment({ status: 'PAID', paidAt: new Date() }),
+    );
+    mockOrders.markOrderPaidIfPending.mockResolvedValue(null);
+
+    const result = await service.handlePayosWebhook(buildWebhookPayload());
+
+    expect(result).toEqual({
+      received: true,
+      duplicate: false,
+      ignored: false,
+    });
+    expect(warnSpy).toHaveBeenCalledTimes(2);
+    expect(mockPayments.markPaidFromWebhook).toHaveBeenCalledTimes(1);
+    expect(mockOrders.markOrderPaidIfPending).toHaveBeenCalledWith(ORDER_ID, mockTx);
+  });
 });
