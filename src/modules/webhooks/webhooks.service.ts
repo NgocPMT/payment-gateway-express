@@ -71,7 +71,23 @@ export class WebhooksService {
           throw new IgnoredWebhookRollbackError();
         }
 
-        void this.orders;
+        const lockedOrder = await this.orders.lockOrderById(paymentMeta.orderId, tx);
+        const lockedPayment = await this.payments.lockByOrderCode(
+          verifiedData.orderCode,
+          tx,
+        );
+        if (lockedPayment === null) {
+          throw new IgnoredWebhookRollbackError();
+        }
+
+        const isPaidEvent =
+          payload.success === true &&
+          verifiedData.code === WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE;
+        if (!isPaidEvent) {
+          return { received: true, duplicate: false, ignored: false };
+        }
+
+        void lockedOrder;
         throw new Error('Not implemented');
       });
     } catch (error: unknown) {
