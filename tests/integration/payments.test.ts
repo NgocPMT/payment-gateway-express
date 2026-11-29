@@ -192,7 +192,7 @@ describe('Payments API Integration', () => {
 
       expect(created.orderId).toBe(order.id);
       expect(created.amount).toBe(75000);
-      expect(created.status).toBe('pending');
+      expect(created.status).toBe('PENDING');
       expect(created.paymentLinkId).toBeTruthy();
       expect(created.checkoutUrl).toBeTruthy();
       expect(created.qrCode).toBeTruthy();

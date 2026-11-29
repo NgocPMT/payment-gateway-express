@@ -1,0 +1,147 @@
+import type { NextFunction, Request, Response } from 'express';
+import { describe, expect, it, vi } from 'vitest';
+
+import * as idempotencyMiddleware from '../../../src/middleware/idempotency.middleware.js';
+import { PaymentsController } from '../../../src/modules/payments/payments.controller.js';
+import type { PaymentDTO } from '../../../src/modules/payments/payments.schemas.js';
+import type {
+  PaymentsService,
+  PreparedPaymentCreation,
+} from '../../../src/modules/payments/payments.service.js';
+import { HTTP_STATUS } from '../../../src/shared/constants/http-status.js';
+import { createHttpError } from '../../../src/shared/errors/http-error.js';
+
+function createPaymentDtoFixture(overrides: Partial<PaymentDTO> = {}): PaymentDTO {
+  return {
+    id: '22222222-2222-4222-8222-222222222222',
+    orderId: '11111111-1111-4111-8111-111111111111',
+    orderCode: 123456,
+    paymentLinkId: 'payos-link-1',
+    checkoutUrl: 'https://pay.payos.vn/web/123456',
+    qrCode: '000201010212',
+    amount: 50000,
+    status: 'PENDING',
+    expiresAt: '2026-11-29T12:00:00.000Z',
+    paidAt: null,
+    cancelledAt: null,
+    createdAt: '2026-11-29T11:00:00.000Z',
+    updatedAt: '2026-11-29T11:00:00.000Z',
+    ...overrides,
+  };
+}
+
+function createPreparedFixture(): PreparedPaymentCreation {
+  return {
+    userId: 'user-1',
+    orderId: '11111111-1111-4111-8111-111111111111',
+    orderCode: 123456,
+    paymentLinkId: 'payos-link-1',
+    checkoutUrl: 'https://pay.payos.vn/web/123456',
+    qrCode: '000201010212',
+    amount: 50000,
+    expiresAt: new Date('2026-11-29T12:00:00.000Z'),
+    lockKey: 'lock:order:1',
+    lockToken: 'token-1',
+  };
+}
+
+function createMockResponse(validated?: Record<string, unknown>): Response {
+  const res = {
+    locals: { validated },
+    status: vi.fn().mockReturnThis(),
+    json: vi.fn().mockReturnThis(),
+  };
+  return res as unknown as Response;
+}
+
+describe('PaymentsController', () => {
+  it('createPayment prepares, commits, and returns 201 via executeExternalIdempotent', async () => {
+    const payment = createPaymentDtoFixture();
+    const prepared = createPreparedFixture();
+    const preparePaymentCreation = vi.fn().mockResolvedValue(prepared);
+    const commitPaymentCreation = vi.fn().mockResolvedValue(payment);
+    const compensatePaymentCreation = vi.fn().mockResolvedValue(undefined);
+
+    const spy = vi
+      .spyOn(idempotencyMiddleware, 'executeExternalIdempotent')
+      .mockImplementation(async (_res, _status, prepare, commit) => {
+        const prep = await prepare();
+        return commit(prep, undefined as never);
+      });
+
+    const controller = new PaymentsController({
+      preparePaymentCreation,
+      commitPaymentCreation,
+      compensatePaymentCreation,
+    } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const res = createMockResponse({
+      body: { orderId: payment.orderId, expiresInSeconds: 300 },
+    });
+    const next = vi.fn() as NextFunction;
+
+    await controller.createPayment(req, res, next);
+
+    expect(preparePaymentCreation).toHaveBeenCalledWith('user-1', {
+      orderId: payment.orderId,
+      expiresInSeconds: 300,
+    });
+    expect(commitPaymentCreation).toHaveBeenCalledWith(prepared, undefined);
+    expect(res.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_201_CREATED);
+    expect(res.json).toHaveBeenCalledWith(payment);
+    expect(next).not.toHaveBeenCalled();
+
+    spy.mockRestore();
+  });
+
+  it('createPayment invokes compensatePaymentCreation when commit fails and forwards error', async () => {
+    const prepared = createPreparedFixture();
+    const commitError = createHttpError(HTTP_STATUS.HTTP_409_CONFLICT, 'Conflict');
+    const preparePaymentCreation = vi.fn().mockResolvedValue(prepared);
+    const commitPaymentCreation = vi.fn().mockRejectedValue(commitError);
+    const compensatePaymentCreation = vi.fn().mockResolvedValue(undefined);
+
+    const spy = vi
+      .spyOn(idempotencyMiddleware, 'executeExternalIdempotent')
+      .mockImplementation(async (_res, _status, prepare, commit, compensate) => {
+        const prep = await prepare();
+        try {
+          return await commit(prep, undefined as never);
+        } catch (error) {
+          await compensate?.(prep, error);
+          throw error;
+        }
+      });
+
+    const controller = new PaymentsController({
+      preparePaymentCreation,
+      commitPaymentCreation,
+      compensatePaymentCreation,
+    } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const res = createMockResponse({ body: { orderId: prepared.orderId } });
+    const next = vi.fn() as NextFunction;
+
+    await controller.createPayment(req, res, next);
+
+    expect(compensatePaymentCreation).toHaveBeenCalledWith(prepared);
+    expect(next).toHaveBeenCalledWith(commitError);
+
+    spy.mockRestore();
+  });
+
+  it('forwards 401 when req.user is missing', async () => {
+    const controller = new PaymentsController({} as PaymentsService);
+    const req = {} as Request;
+    const res = createMockResponse({ body: { orderId: '11111111-1111-4111-8111-111111111111' } });
+    const next = vi.fn() as NextFunction;
+
+    await controller.createPayment(req, res, next);
+
+    expect(next).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
+    );
+  });
+});

@@ -1,0 +1,65 @@
+import type { OpenAPIRegistry } from '@asteasolutions/zod-to-openapi';
+import { z } from 'zod';
+
+import { IDEMPOTENCY_KEY_MAX_LENGTH } from '../../middleware/idempotency.middleware.js';
+import { HTTP_STATUS } from '../../shared/constants/http-status.js';
+import { createPaymentSchema, paymentDtoSchema } from './payments.schemas.js';
+
+const idempotencyHeaderSchema = z.object({
+  'Idempotency-Key': z.string().min(1).max(IDEMPOTENCY_KEY_MAX_LENGTH).openapi({
+    description: 'Unique key to guarantee idempotent payment creation across retries',
+    example: '018f6e72-5555-7e28-9f20-b42e77b4a1b4',
+  }),
+});
+
+export function registerPaymentsOpenApi(registry: OpenAPIRegistry): void {
+  const registeredCreatePaymentRequest = registry.register(
+    'CreatePaymentRequest',
+    createPaymentSchema,
+  );
+  const registeredPaymentDto = registry.register('PaymentDTO', paymentDtoSchema);
+
+  registry.registerPath({
+    method: 'post',
+    path: '/api/v1/payments',
+    tags: ['Payments'],
+    summary: 'Create a PayOS payment link for an order',
+    security: [{ bearerAuth: [] }],
+    request: {
+      headers: idempotencyHeaderSchema,
+      body: {
+        content: {
+          'application/json': {
+            schema: registeredCreatePaymentRequest,
+          },
+        },
+      },
+    },
+    responses: {
+      [HTTP_STATUS.HTTP_201_CREATED]: {
+        description: 'Payment link created successfully',
+        content: {
+          'application/json': {
+            schema: registeredPaymentDto,
+          },
+        },
+      },
+      [HTTP_STATUS.HTTP_400_BAD_REQUEST]: {
+        description: 'Invalid payment payload or missing Idempotency-Key header',
+      },
+      [HTTP_STATUS.HTTP_401_UNAUTHORIZED]: {
+        description: 'Authentication required',
+      },
+      [HTTP_STATUS.HTTP_404_NOT_FOUND]: {
+        description: 'Order not found',
+      },
+      [HTTP_STATUS.HTTP_409_CONFLICT]: {
+        description:
+          'Order is not pending, already has an active pending payment, or request is in progress',
+      },
+      [HTTP_STATUS.HTTP_422_UNPROCESSABLE_ENTITY]: {
+        description: 'Idempotency-Key reused with a different request payload',
+      },
+    },
+  });
+}
