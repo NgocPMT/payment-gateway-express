@@ -37,17 +37,20 @@ export const listPaymentsQuerySchema = paginationQuerySchema.extend({
 
 export type ListPaymentsQuery = z.infer<typeof listPaymentsQuerySchema>;
 
-export const cancelPaymentSchema = z.object({
-  reason: z
-    .string()
-    .trim()
-    .min(1, 'Cancel reason cannot be empty')
-    .max(
-      PAYMENT_CONFIG.CANCEL_REASON_MAX_LENGTH,
-      `Cancel reason must be at most ${PAYMENT_CONFIG.CANCEL_REASON_MAX_LENGTH} characters`,
-    )
-    .optional(),
-});
+export const cancelPaymentSchema = z
+  .object({
+    reason: z
+      .string()
+      .trim()
+      .min(1, 'Cancel reason cannot be empty')
+      .max(
+        PAYMENT_CONFIG.CANCEL_REASON_MAX_LENGTH,
+        `Cancel reason must be at most ${PAYMENT_CONFIG.CANCEL_REASON_MAX_LENGTH} characters`,
+      )
+      .optional(),
+  })
+  .optional()
+  .default({});
 
 export type CancelPaymentRequest = z.infer<typeof cancelPaymentSchema>;
 
