@@ -1,4 +1,4 @@
-import { and, count, desc, eq } from 'drizzle-orm';
+import { and, count, desc, eq, ne } from 'drizzle-orm';
 import { db } from '../../config/db.js';
 import { orders, type OrderStatus } from '../../models/order.model.js';
 import {
@@ -239,6 +239,28 @@ export class PaymentsRepository {
       .update(payments)
       .set(setValues)
       .where(and(eq(payments.id, id), eq(payments.status, 'PENDING')))
+      .returning();
+
+    return updated ?? null;
+  }
+
+  /**
+   * Transitions a payment to PAID from any non-PAID state (PENDING, CANCELLED, or EXPIRED)
+   * when an authoritative provider webhook confirms settlement.
+   */
+  async markPaidIfNotPaid(
+    id: string,
+    paidAt: Date,
+    executor: PaymentDbExecutor = db,
+  ): Promise<PaymentRecord | null> {
+    const [updated] = await executor
+      .update(payments)
+      .set({
+        status: 'PAID',
+        paidAt,
+        updatedAt: new Date(),
+      })
+      .where(and(eq(payments.id, id), ne(payments.status, 'PAID')))
       .returning();
 
     return updated ?? null;
