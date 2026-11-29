@@ -421,7 +421,7 @@ describe('PaymentsService', () => {
       });
       expect(result).toEqual({
         items: [],
-        meta: { page: 1, limit: 20, total: 0, totalPages: 0 },
+        pagination: { page: 1, limit: 20, total: 0, totalPages: 0 },
       });
     });
   });

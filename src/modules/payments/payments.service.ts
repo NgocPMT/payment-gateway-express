@@ -267,7 +267,7 @@ export class PaymentsService {
     const { items, total } = await this.repository.findManyByUserId(userId, options);
     return {
       items: items.map((payment) => this.mapPaymentDto(payment)),
-      meta: buildPaginationMeta(query.page, query.limit, total),
+      pagination: buildPaginationMeta(query.page, query.limit, total),
     };
   }
 
