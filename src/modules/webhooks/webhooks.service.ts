@@ -1,17 +1,30 @@
-import type { Webhook } from '@payos/node';
+import type { Webhook, WebhookData } from '@payos/node';
 
 import { db } from '../../config/db.js';
 import { getPayosClient, type PayosGatewayClient } from '../../config/payos.js';
+import { HTTP_STATUS } from '../../shared/constants/http-status.js';
+import { createHttpError } from '../../shared/errors/http-error.js';
 import { ordersService, type OrdersService } from '../orders/orders.service.js';
 import { paymentsService, type PaymentsService } from '../payments/payments.service.js';
 import {
+  WEBHOOK_CONFIG,
+  WEBHOOK_ERROR_CODES,
+  WEBHOOK_ERROR_MESSAGES,
+} from './webhooks.constants.js';
+import {
   webhooksRepository,
-  type WebhookDbExecutor,
   type WebhooksRepository,
 } from './webhooks.repository.js';
 import type { PayosWebhookPayload, PayosWebhookResponse } from './webhooks.schemas.js';
 
 export type WebhookDatabase = Pick<typeof db, 'transaction'>;
+
+class IgnoredWebhookRollbackError extends Error {
+  constructor() {
+    super('Ignored PayOS webhook rollback');
+    this.name = 'IgnoredWebhookRollbackError';
+  }
+}
 
 export class WebhooksService {
   constructor(
@@ -29,14 +42,56 @@ export class WebhooksService {
   ) {}
 
   async handlePayosWebhook(payload: PayosWebhookPayload): Promise<PayosWebhookResponse> {
-    void (payload as Webhook);
-    void this.repository;
-    void this.payments;
-    void this.orders;
-    void this.payosClientFactory;
-    void this.database;
-    void (null as unknown as WebhookDbExecutor);
-    throw new Error('Not implemented');
+    const verifiedData = await this.verifySignature(payload);
+
+    try {
+      return await this.database.transaction(async (tx) => {
+        const insertedEvent = await this.repository.insertIfNew(
+          {
+            orderCode: verifiedData.orderCode,
+            reference: verifiedData.reference,
+            code: verifiedData.code,
+            amount: verifiedData.amount,
+            payload: payload as Record<string, unknown>,
+          },
+          tx,
+        );
+
+        if (insertedEvent === null) {
+          return { received: true, duplicate: true, ignored: false };
+        }
+
+        const paymentMeta = await this.payments.findByOrderCode(verifiedData.orderCode, tx);
+        if (paymentMeta === null) {
+          if (verifiedData.orderCode !== WEBHOOK_CONFIG.PAYOS_TEST_PING_ORDER_CODE) {
+            console.warn(
+              `[WebhooksService] Ignoring PayOS webhook for unknown orderCode=${verifiedData.orderCode} reference=${verifiedData.reference}`,
+            );
+          }
+          throw new IgnoredWebhookRollbackError();
+        }
+
+        void this.orders;
+        throw new Error('Not implemented');
+      });
+    } catch (error: unknown) {
+      if (error instanceof IgnoredWebhookRollbackError) {
+        return { received: true, duplicate: false, ignored: true };
+      }
+      throw error;
+    }
+  }
+
+  private async verifySignature(payload: PayosWebhookPayload): Promise<WebhookData> {
+    try {
+      return await this.payosClientFactory().verifyPaymentWebhookData(payload as Webhook);
+    } catch {
+      throw createHttpError(
+        HTTP_STATUS.HTTP_401_UNAUTHORIZED,
+        WEBHOOK_ERROR_MESSAGES.INVALID_SIGNATURE,
+        WEBHOOK_ERROR_CODES.INVALID_WEBHOOK_SIGNATURE,
+      );
+    }
   }
 }
 
