@@ -38,6 +38,7 @@ export function registerPaymentsOpenApi(registry: OpenAPIRegistry): void {
     request: {
       headers: idempotencyHeaderSchema,
       body: {
+        required: true,
         content: {
           'application/json': {
             schema: registeredCreatePaymentRequest,
