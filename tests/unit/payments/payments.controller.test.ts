@@ -91,6 +91,7 @@ describe('PaymentsController', () => {
       expiresInSeconds: 300,
     });
     expect(commitPaymentCreation).toHaveBeenCalledWith(prepared, undefined);
+    expect(spy.mock.calls[0]?.length).toBe(6);
     expect(res.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_201_CREATED);
     expect(res.json).toHaveBeenCalledWith(payment);
     expect(next).not.toHaveBeenCalled();

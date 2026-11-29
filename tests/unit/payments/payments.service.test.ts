@@ -332,7 +332,16 @@ describe('PaymentsService', () => {
       );
     });
 
-    it('maps PostgreSQL 23505 on payments_one_pending_per_order_idx to 409 and releases lock', async () => {
+    it('does not release Redis lock inside commitPaymentCreation when caller-managed tx is provided', async () => {
+      mockRepo.createPayment = vi.fn().mockResolvedValue(buildPayment());
+      const prepared = await service.preparePaymentCreation(USER_ID, { orderId: ORDER_ID });
+
+      await service.commitPaymentCreation(prepared, fakeTx);
+
+      expect(mockRedis.eval).not.toHaveBeenCalled();
+    });
+
+    it('maps PostgreSQL 23505 on payments_one_pending_per_order_idx to 409 and releases lock in standalone mode', async () => {
       const prepared = await service.preparePaymentCreation(USER_ID, { orderId: ORDER_ID });
       const pgUniqueError = Object.assign(new Error('duplicate key'), {
         code: '23505',
@@ -340,7 +349,7 @@ describe('PaymentsService', () => {
       });
       mockRepo.createPayment = vi.fn().mockRejectedValue(pgUniqueError);
 
-      await expect(service.commitPaymentCreation(prepared, fakeTx)).rejects.toSatisfy(
+      await expect(service.commitPaymentCreation(prepared)).rejects.toSatisfy(
         (err: unknown) =>
           isHttpError(err) &&
           err.statusCode === HTTP_STATUS.HTTP_409_CONFLICT &&
