@@ -197,7 +197,7 @@ export class PaymentsRepository {
         .from(payments)
         .innerJoin(orders, eq(payments.orderId, orders.id))
         .where(whereClause)
-        .orderBy(desc(payments.createdAt))
+        .orderBy(desc(payments.createdAt), desc(payments.id))
         .limit(options.limit)
         .offset(offset),
       executor
