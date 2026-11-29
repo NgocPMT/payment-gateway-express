@@ -58,6 +58,17 @@ export class PaymentsController {
       next(error);
     }
   };
+
+  syncPayment: RequestHandler = async (req, res, next) => {
+    try {
+      const userId = requireAuthenticatedUserId(req);
+      const { id } = res.locals.validated?.params as PaymentIdParam;
+      const result = await this.service.syncPayment(userId, id);
+      res.status(HTTP_STATUS.HTTP_200_OK).json(result);
+    } catch (error) {
+      next(error);
+    }
+  };
 }
 
 export const paymentsController = new PaymentsController();

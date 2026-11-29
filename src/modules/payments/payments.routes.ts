@@ -22,3 +22,8 @@ paymentsRouter.post(
 );
 paymentsRouter.get('/', validateQuery(listPaymentsQuerySchema), paymentsController.listPayments);
 paymentsRouter.get('/:id', validateParams(paymentIdParamSchema), paymentsController.getPaymentById);
+paymentsRouter.patch(
+  '/:id/sync',
+  validateParams(paymentIdParamSchema),
+  paymentsController.syncPayment,
+);

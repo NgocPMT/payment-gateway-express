@@ -130,4 +130,34 @@ export function registerPaymentsOpenApi(registry: OpenAPIRegistry): void {
       },
     },
   });
+
+  registry.registerPath({
+    method: 'patch',
+    path: '/api/v1/payments/{id}/sync',
+    tags: ['Payments'],
+    summary: 'Synchronize payment status with PayOS',
+    security: [{ bearerAuth: [] }],
+    request: {
+      params: paymentIdParamSchema,
+    },
+    responses: {
+      [HTTP_STATUS.HTTP_200_OK]: {
+        description: 'Payment synchronized successfully',
+        content: {
+          'application/json': {
+            schema: registeredPaymentDto,
+          },
+        },
+      },
+      [HTTP_STATUS.HTTP_400_BAD_REQUEST]: {
+        description: 'Invalid payment ID format',
+      },
+      [HTTP_STATUS.HTTP_401_UNAUTHORIZED]: {
+        description: 'Authentication required',
+      },
+      [HTTP_STATUS.HTTP_404_NOT_FOUND]: {
+        description: 'Payment not found',
+      },
+    },
+  });
 }

@@ -269,4 +269,45 @@ describe('PaymentsController', () => {
 
     expect(next).toHaveBeenCalledWith(notFoundError);
   });
+
+  it('syncPayment delegates validated param id and returns 200', async () => {
+    const payment = createPaymentDtoFixture({ status: 'PAID' });
+    const syncPayment = vi.fn().mockResolvedValue(payment);
+    const controller = new PaymentsController({ syncPayment } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const res = createMockResponse({ params: { id: payment.id } });
+    const next = vi.fn() as NextFunction;
+
+    await controller.syncPayment(req, res, next);
+
+    expect(syncPayment).toHaveBeenCalledWith('user-1', payment.id);
+    expect(res.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_200_OK);
+    expect(res.json).toHaveBeenCalledWith(payment);
+    expect(next).not.toHaveBeenCalled();
+  });
+
+  it('syncPayment forwards 401 when req.user is missing and forwards service errors', async () => {
+    const notFoundError = createHttpError(HTTP_STATUS.HTTP_404_NOT_FOUND, 'Payment not found');
+    const syncPayment = vi.fn().mockRejectedValue(notFoundError);
+    const controller = new PaymentsController({ syncPayment } as unknown as PaymentsService);
+
+    const nextUnauth = vi.fn() as NextFunction;
+    await controller.syncPayment(
+      {} as Request,
+      createMockResponse({ params: { id: '22222222-2222-4222-8222-222222222222' } }),
+      nextUnauth,
+    );
+    expect(nextUnauth).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
+    );
+
+    const nextErr = vi.fn() as NextFunction;
+    await controller.syncPayment(
+      { user: { id: 'user-1' } } as Request,
+      createMockResponse({ params: { id: '22222222-2222-4222-8222-222222222222' } }),
+      nextErr,
+    );
+    expect(nextErr).toHaveBeenCalledWith(notFoundError);
+  });
 });
