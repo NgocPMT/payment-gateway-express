@@ -376,4 +376,47 @@ describe('Payments API Integration', () => {
       expect(outOfRangeData.pagination.page).toBe(99);
     });
   });
+
+  describe('GET /api/v1/payments/:id', () => {
+    it('rejects unauthenticated requests with 401', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments/${randomUUID()}`);
+      expect(response.status).toBe(HTTP_STATUS.HTTP_401_UNAUTHORIZED);
+    });
+
+    it('rejects invalid UUID parameter with 400', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments/not-a-uuid`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(response.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+    });
+
+    it('returns owned payment by id and returns 404 for another user payment', async () => {
+      const order = await createOrder(userAToken, 45000, 'Get payment by id order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-get-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const createBody = await createRes.text();
+      expect(createRes.status, createBody).toBe(HTTP_STATUS.HTTP_201_CREATED);
+      const created = JSON.parse(createBody) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const getOwned = await fetch(`${baseUrl}/api/v1/payments/${created.id}`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const getOwnedBody = await getOwned.text();
+      expect(getOwned.status, getOwnedBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      expect(JSON.parse(getOwnedBody) as PaymentDTO).toEqual(created);
+
+      const getForeign = await fetch(`${baseUrl}/api/v1/payments/${created.id}`, {
+        headers: { authorization: `Bearer ${userBToken}` },
+      });
+      expect(getForeign.status).toBe(HTTP_STATUS.HTTP_404_NOT_FOUND);
+    });
+  });
 });
