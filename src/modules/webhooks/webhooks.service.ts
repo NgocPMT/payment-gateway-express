@@ -87,8 +87,37 @@ export class WebhooksService {
           return { received: true, duplicate: false, ignored: false };
         }
 
-        void lockedOrder;
-        throw new Error('Not implemented');
+        if (verifiedData.amount !== lockedPayment.amount) {
+          throw createHttpError(
+            HTTP_STATUS.HTTP_400_BAD_REQUEST,
+            WEBHOOK_ERROR_MESSAGES.AMOUNT_MISMATCH,
+            WEBHOOK_ERROR_CODES.WEBHOOK_AMOUNT_MISMATCH,
+          );
+        }
+
+        if (lockedPayment.status === 'PAID') {
+          return { received: true, duplicate: false, ignored: true };
+        }
+
+        if (lockedPayment.status !== 'PENDING') {
+          console.warn(
+            `[WebhooksService] Late PAID recovery for payment=${lockedPayment.id} previousStatus=${lockedPayment.status} orderCode=${verifiedData.orderCode}`,
+          );
+        }
+
+        await this.payments.markPaidFromWebhook(lockedPayment.id, new Date(), tx);
+
+        const updatedOrder = await this.orders.markOrderPaidIfPending(
+          lockedPayment.orderId,
+          tx,
+        );
+        if (updatedOrder === null && lockedOrder.status === 'PAID') {
+          console.warn(
+            `[WebhooksService] Order=${lockedPayment.orderId} already PAID by another payment; payment=${lockedPayment.id} also marked PAID`,
+          );
+        }
+
+        return { received: true, duplicate: false, ignored: false };
       });
     } catch (error: unknown) {
       if (error instanceof IgnoredWebhookRollbackError) {
