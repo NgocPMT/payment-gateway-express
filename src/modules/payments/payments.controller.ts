@@ -3,7 +3,11 @@ import type { Request, RequestHandler } from 'express';
 import { executeExternalIdempotent } from '../../middleware/idempotency.middleware.js';
 import { HTTP_STATUS } from '../../shared/constants/http-status.js';
 import { createHttpError } from '../../shared/errors/http-error.js';
-import type { CreatePaymentRequest, ListPaymentsQuery } from './payments.schemas.js';
+import type {
+  CreatePaymentRequest,
+  ListPaymentsQuery,
+  PaymentIdParam,
+} from './payments.schemas.js';
 import { paymentsService, type PaymentsService } from './payments.service.js';
 
 function requireAuthenticatedUserId(req: Request): string {
@@ -38,6 +42,17 @@ export class PaymentsController {
       const userId = requireAuthenticatedUserId(req);
       const query = res.locals.validated?.query as ListPaymentsQuery;
       const result = await this.service.listPayments(userId, query);
+      res.status(HTTP_STATUS.HTTP_200_OK).json(result);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  getPaymentById: RequestHandler = async (req, res, next) => {
+    try {
+      const userId = requireAuthenticatedUserId(req);
+      const { id } = res.locals.validated?.params as PaymentIdParam;
+      const result = await this.service.getPaymentById(userId, id);
       res.status(HTTP_STATUS.HTTP_200_OK).json(result);
     } catch (error) {
       next(error);

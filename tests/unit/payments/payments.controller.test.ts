@@ -168,4 +168,21 @@ describe('PaymentsController', () => {
     expect(res.json).toHaveBeenCalledWith(paginated);
     expect(next).not.toHaveBeenCalled();
   });
+
+  it('getPaymentById delegates validated param id and returns 200', async () => {
+    const payment = createPaymentDtoFixture();
+    const getPaymentById = vi.fn().mockResolvedValue(payment);
+    const controller = new PaymentsController({ getPaymentById } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const res = createMockResponse({ params: { id: payment.id } });
+    const next = vi.fn() as NextFunction;
+
+    await controller.getPaymentById(req, res, next);
+
+    expect(getPaymentById).toHaveBeenCalledWith('user-1', payment.id);
+    expect(res.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_200_OK);
+    expect(res.json).toHaveBeenCalledWith(payment);
+    expect(next).not.toHaveBeenCalled();
+  });
 });

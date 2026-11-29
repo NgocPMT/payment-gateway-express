@@ -8,6 +8,7 @@ import {
   listPaymentsQuerySchema,
   paginatedPaymentsResponseSchema,
   paymentDtoSchema,
+  paymentIdParamSchema,
 } from './payments.schemas.js';
 
 const idempotencyHeaderSchema = z.object({
@@ -95,6 +96,36 @@ export function registerPaymentsOpenApi(registry: OpenAPIRegistry): void {
       },
       [HTTP_STATUS.HTTP_401_UNAUTHORIZED]: {
         description: 'Authentication required',
+      },
+    },
+  });
+
+  registry.registerPath({
+    method: 'get',
+    path: '/api/v1/payments/{id}',
+    tags: ['Payments'],
+    summary: 'Get a single payment by ID',
+    security: [{ bearerAuth: [] }],
+    request: {
+      params: paymentIdParamSchema,
+    },
+    responses: {
+      [HTTP_STATUS.HTTP_200_OK]: {
+        description: 'Payment retrieved successfully',
+        content: {
+          'application/json': {
+            schema: registeredPaymentDto,
+          },
+        },
+      },
+      [HTTP_STATUS.HTTP_400_BAD_REQUEST]: {
+        description: 'Invalid payment ID format',
+      },
+      [HTTP_STATUS.HTTP_401_UNAUTHORIZED]: {
+        description: 'Authentication required',
+      },
+      [HTTP_STATUS.HTTP_404_NOT_FOUND]: {
+        description: 'Payment not found',
       },
     },
   });
