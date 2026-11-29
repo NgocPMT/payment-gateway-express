@@ -502,6 +502,59 @@ describe('Payments API Integration', () => {
       expect(crossTenantData.items).toEqual([]);
       expect(crossTenantData.pagination.total).toBe(0);
     });
+
+    it('breaks createdAt ties deterministically by payment id descending across pages', async () => {
+      const order1 = await createOrder(userAToken, 44000, 'Tie break 1');
+      const order2 = await createOrder(userAToken, 44500, 'Tie break 2');
+      const sameTimestamp = new Date('2026-12-01T00:00:00.000Z');
+      const smallerId = '01900000-0000-7000-8000-000000000001';
+      const largerId = '01900000-0000-7000-8000-000000000002';
+
+      await db.insert(payments).values([
+        {
+          id: smallerId,
+          orderId: order1.id,
+          orderCode: Date.now() * 1000 + 1,
+          paymentLinkId: 'tie-link-1',
+          checkoutUrl: 'https://pay.payos.vn/web/tie-1',
+          qrCode: '000201010212',
+          amount: 44000,
+          status: 'CANCELLED',
+          expiresAt: sameTimestamp,
+          createdAt: sameTimestamp,
+          updatedAt: sameTimestamp,
+        },
+        {
+          id: largerId,
+          orderId: order2.id,
+          orderCode: Date.now() * 1000 + 2,
+          paymentLinkId: 'tie-link-2',
+          checkoutUrl: 'https://pay.payos.vn/web/tie-2',
+          qrCode: '000201010212',
+          amount: 44500,
+          status: 'CANCELLED',
+          expiresAt: sameTimestamp,
+          createdAt: sameTimestamp,
+          updatedAt: sameTimestamp,
+        },
+      ]);
+
+      const page1Res = await fetch(`${baseUrl}/api/v1/payments?status=CANCELLED&page=1&limit=1`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const page2Res = await fetch(`${baseUrl}/api/v1/payments?status=CANCELLED&page=2&limit=1`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+
+      expect(page1Res.status).toBe(HTTP_STATUS.HTTP_200_OK);
+      expect(page2Res.status).toBe(HTTP_STATUS.HTTP_200_OK);
+
+      const page1 = (await page1Res.json()) as PaginatedPaymentsResponse;
+      const page2 = (await page2Res.json()) as PaginatedPaymentsResponse;
+
+      expect(page1.items[0]?.id).toBe(largerId);
+      expect(page2.items[0]?.id).toBe(smallerId);
+    });
   });
 
   describe('GET /api/v1/payments/:id', () => {
