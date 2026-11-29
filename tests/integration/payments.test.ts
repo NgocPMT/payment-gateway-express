@@ -547,6 +547,143 @@ describe('Payments API Integration', () => {
     });
   });
 
+  describe('PATCH /api/v1/payments/:id/sync', () => {
+    it('rejects unauthenticated requests with 401', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments/${randomUUID()}/sync`, {
+        method: 'PATCH',
+      });
+      expect(response.status).toBe(HTTP_STATUS.HTTP_401_UNAUTHORIZED);
+    });
+
+    it('rejects invalid UUID parameter with 400', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments/not-a-uuid/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(response.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+    });
+
+    it('returns 404 for another user payment', async () => {
+      const order = await createOrder(userAToken, 51000, 'Sync ownership order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-own-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const foreignRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userBToken}` },
+      });
+      expect(foreignRes.status).toBe(HTTP_STATUS.HTTP_404_NOT_FOUND);
+    });
+
+    it('syncs EXPIRED MockPayOS status and allows creating a new payment on the same PENDING order', async () => {
+      const order = await createOrder(userAToken, 52000, 'Sync expired order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-exp-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const redis = await requireRedis();
+      const rawStored = await redis.get(`mock:payos:payment:${created.orderCode}`);
+      const stored = JSON.parse(rawStored as string) as MockStoredPayment;
+      stored.status = 'EXPIRED';
+      await redis.set(`mock:payos:payment:${created.orderCode}`, JSON.stringify(stored));
+
+      const syncRes = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const syncBody = await syncRes.text();
+      expect(syncRes.status, syncBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const synced = JSON.parse(syncBody) as PaymentDTO;
+      expect(synced.status).toBe('EXPIRED');
+
+      const retryRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-exp-retry-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const retryBody = await retryRes.text();
+      expect(retryRes.status, retryBody).toBe(HTTP_STATUS.HTTP_201_CREATED);
+      const retried = JSON.parse(retryBody) as PaymentDTO;
+      createdOrderCodes.push(retried.orderCode);
+      expect(retried.id).not.toBe(created.id);
+      expect(retried.status).toBe('PENDING');
+    });
+
+    it('syncs PAID MockPayOS status idempotently, marks order PAID, and rejects retry payment creation with 409', async () => {
+      const order = await createOrder(userAToken, 53000, 'Sync paid order');
+      const createRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-paid-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      const created = JSON.parse(await createRes.text()) as PaymentDTO;
+      createdOrderCodes.push(created.orderCode);
+
+      const redis = await requireRedis();
+      const rawStored = await redis.get(`mock:payos:payment:${created.orderCode}`);
+      const stored = JSON.parse(rawStored as string) as MockStoredPayment;
+      stored.status = 'PAID';
+      await redis.set(`mock:payos:payment:${created.orderCode}`, JSON.stringify(stored));
+
+      const firstSync = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const firstBody = await firstSync.text();
+      expect(firstSync.status, firstBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const firstSynced = JSON.parse(firstBody) as PaymentDTO;
+      expect(firstSynced.status).toBe('PAID');
+      expect(firstSynced.paidAt).toBeTruthy();
+
+      const secondSync = await fetch(`${baseUrl}/api/v1/payments/${created.id}/sync`, {
+        method: 'PATCH',
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const secondBody = await secondSync.text();
+      expect(secondSync.status, secondBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      expect(JSON.parse(secondBody) as PaymentDTO).toEqual(firstSynced);
+
+      const [updatedOrder] = await db.select().from(orders).where(eq(orders.id, order.id));
+      expect(updatedOrder?.status).toBe('PAID');
+
+      const retryRes = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-sync-paid-retry-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+      expect(retryRes.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+    });
+  });
+
   describe('OpenAPI Contract', () => {
     it('exposes core payments paths and PaginatedPaymentsResponse schema in /openapi.json', async () => {
       const response = await fetch(`${baseUrl}/openapi.json`);
