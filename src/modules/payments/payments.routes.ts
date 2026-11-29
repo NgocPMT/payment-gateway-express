@@ -5,6 +5,7 @@ import { requireIdempotencyKey } from '../../middleware/idempotency.middleware.j
 import { validateBody, validateParams, validateQuery } from '../../middleware/validate.js';
 import { paymentsController } from './payments.controller.js';
 import {
+  cancelPaymentSchema,
   createPaymentSchema,
   listPaymentsQuerySchema,
   paymentIdParamSchema,
@@ -26,4 +27,10 @@ paymentsRouter.patch(
   '/:id/sync',
   validateParams(paymentIdParamSchema),
   paymentsController.syncPayment,
+);
+paymentsRouter.patch(
+  '/:id/cancel',
+  validateParams(paymentIdParamSchema),
+  validateBody(cancelPaymentSchema),
+  paymentsController.cancelPayment,
 );

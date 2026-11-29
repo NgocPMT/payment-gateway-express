@@ -310,4 +310,55 @@ describe('PaymentsController', () => {
     );
     expect(nextErr).toHaveBeenCalledWith(notFoundError);
   });
+
+  it('cancelPayment delegates reason or defaults omitted body to {} and returns 200', async () => {
+    const payment = createPaymentDtoFixture({ status: 'CANCELLED' });
+    const cancelPayment = vi.fn().mockResolvedValue(payment);
+    const controller = new PaymentsController({ cancelPayment } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const resWithBody = createMockResponse({
+      params: { id: payment.id },
+      body: { reason: 'Customer cancelled' },
+    });
+    const nextWithBody = vi.fn() as NextFunction;
+    await controller.cancelPayment(req, resWithBody, nextWithBody);
+    expect(cancelPayment).toHaveBeenCalledWith('user-1', payment.id, {
+      reason: 'Customer cancelled',
+    });
+    expect(resWithBody.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_200_OK);
+    expect(resWithBody.json).toHaveBeenCalledWith(payment);
+    expect(nextWithBody).not.toHaveBeenCalled();
+
+    const resNoBody = createMockResponse({ params: { id: payment.id } });
+    const nextNoBody = vi.fn() as NextFunction;
+    await controller.cancelPayment(req, resNoBody, nextNoBody);
+    expect(cancelPayment).toHaveBeenCalledWith('user-1', payment.id, {});
+    expect(resNoBody.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_200_OK);
+    expect(nextNoBody).not.toHaveBeenCalled();
+  });
+
+  it('cancelPayment forwards 401 when req.user is missing and forwards service errors', async () => {
+    const conflictError = createHttpError(HTTP_STATUS.HTTP_409_CONFLICT, 'Already paid');
+    const cancelPayment = vi.fn().mockRejectedValue(conflictError);
+    const controller = new PaymentsController({ cancelPayment } as unknown as PaymentsService);
+
+    const nextUnauth = vi.fn() as NextFunction;
+    await controller.cancelPayment(
+      {} as Request,
+      createMockResponse({ params: { id: '22222222-2222-4222-8222-222222222222' } }),
+      nextUnauth,
+    );
+    expect(nextUnauth).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
+    );
+
+    const nextErr = vi.fn() as NextFunction;
+    await controller.cancelPayment(
+      { user: { id: 'user-1' } } as Request,
+      createMockResponse({ params: { id: '22222222-2222-4222-8222-222222222222' }, body: {} }),
+      nextErr,
+    );
+    expect(nextErr).toHaveBeenCalledWith(conflictError);
+  });
 });

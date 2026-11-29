@@ -4,6 +4,7 @@ import { executeExternalIdempotent } from '../../middleware/idempotency.middlewa
 import { HTTP_STATUS } from '../../shared/constants/http-status.js';
 import { createHttpError } from '../../shared/errors/http-error.js';
 import type {
+  CancelPaymentRequest,
   CreatePaymentRequest,
   ListPaymentsQuery,
   PaymentIdParam,
@@ -64,6 +65,18 @@ export class PaymentsController {
       const userId = requireAuthenticatedUserId(req);
       const { id } = res.locals.validated?.params as PaymentIdParam;
       const result = await this.service.syncPayment(userId, id);
+      res.status(HTTP_STATUS.HTTP_200_OK).json(result);
+    } catch (error) {
+      next(error);
+    }
+  };
+
+  cancelPayment: RequestHandler = async (req, res, next) => {
+    try {
+      const userId = requireAuthenticatedUserId(req);
+      const { id } = res.locals.validated?.params as PaymentIdParam;
+      const input = (res.locals.validated?.body as CancelPaymentRequest | undefined) ?? {};
+      const result = await this.service.cancelPayment(userId, id, input);
       res.status(HTTP_STATUS.HTTP_200_OK).json(result);
     } catch (error) {
       next(error);
