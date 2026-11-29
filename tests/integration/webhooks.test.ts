@@ -150,37 +150,39 @@ describe('Webhooks API Integration', () => {
   });
 
   afterAll(async () => {
-    if (trackedOrderCodes.length > 0) {
-      await db
-        .delete(webhookEvents)
-        .where(inArray(webhookEvents.orderCode, trackedOrderCodes));
-      const redis = await requireRedis();
-      await Promise.all(
-        trackedOrderCodes.map((orderCode) =>
-          redis.del(`mock:payos:payment:${orderCode}`),
-        ),
-      );
+    try {
+      if (trackedOrderCodes.length > 0) {
+        await db
+          .delete(webhookEvents)
+          .where(inArray(webhookEvents.orderCode, trackedOrderCodes));
+        const redis = await requireRedis();
+        await Promise.all(
+          trackedOrderCodes.map((orderCode) =>
+            redis.del(`mock:payos:payment:${orderCode}`),
+          ),
+        );
+      }
+
+      const userOrders = await db
+        .select({ id: orders.id })
+        .from(orders)
+        .where(eq(orders.userId, userId));
+      const orderIds = userOrders.map((row) => row.id);
+      if (orderIds.length > 0) {
+        await db.delete(payments).where(inArray(payments.orderId, orderIds));
+        await db.delete(orders).where(inArray(orders.id, orderIds));
+      }
+
+      await db.delete(idempotencyKeys).where(eq(idempotencyKeys.userId, userId));
+      await db.delete(accounts).where(eq(accounts.userId, userId));
+      await db.delete(users).where(eq(users.id, userId));
+    } finally {
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+      });
+      await disconnectRedis();
+      await disconnectDatabase();
     }
-
-    const userOrders = await db
-      .select({ id: orders.id })
-      .from(orders)
-      .where(eq(orders.userId, userId));
-    const orderIds = userOrders.map((row) => row.id);
-    if (orderIds.length > 0) {
-      await db.delete(payments).where(inArray(payments.orderId, orderIds));
-      await db.delete(orders).where(inArray(orders.id, orderIds));
-    }
-
-    await db.delete(idempotencyKeys).where(eq(idempotencyKeys.userId, userId));
-    await db.delete(accounts).where(eq(accounts.userId, userId));
-    await db.delete(users).where(eq(users.id, userId));
-
-    await new Promise<void>((resolve) => {
-      server.close(() => resolve());
-    });
-    await disconnectRedis();
-    await disconnectDatabase();
   });
 
   it('rejects malformed payload with 400 and Zod issues', async () => {
@@ -197,7 +199,7 @@ describe('Webhooks API Integration', () => {
   });
 
   it('rejects invalid or tampered HMAC signature with 401 INVALID_WEBHOOK_SIGNATURE', async () => {
-    const { payment } = await createOrderAndPayment(120000);
+    const { order, payment } = await createOrderAndPayment(120000);
     const valid = buildSignedWebhook({
       data: {
         orderCode: payment.orderCode,
@@ -221,6 +223,10 @@ describe('Webhooks API Integration', () => {
       .from(webhookEvents)
       .where(eq(webhookEvents.orderCode, payment.orderCode));
     expect(events).toHaveLength(0);
+    const [pRow] = await db.select().from(payments).where(eq(payments.id, payment.id));
+    const [oRow] = await db.select().from(orders).where(eq(orders.id, order.id));
+    expect(pRow?.status).toBe('PENDING');
+    expect(oRow?.status).toBe('PENDING');
   });
 
   it('returns ignored: true without persisting rows for PayOS test ping (123) and unknown orderCode', async () => {
@@ -298,6 +304,18 @@ describe('Webhooks API Integration', () => {
     expect(updatedPayment?.status).toBe('PAID');
     expect(updatedPayment?.paidAt).not.toBeNull();
     expect(updatedOrder?.status).toBe('PAID');
+
+    const getPaymentRes = await fetch(`${baseUrl}/api/v1/payments/${payment.id}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(getPaymentRes.status).toBe(HTTP_STATUS.HTTP_200_OK);
+    expect(((await getPaymentRes.json()) as PaymentDTO).status).toBe('PAID');
+
+    const getOrderRes = await fetch(`${baseUrl}/api/v1/orders/${order.id}`, {
+      headers: { authorization: `Bearer ${token}` },
+    });
+    expect(getOrderRes.status).toBe(HTTP_STATUS.HTTP_200_OK);
+    expect(((await getOrderRes.json()) as OrderDTO).status).toBe('PAID');
 
     const res2 = await postWebhook(payload);
     expect(res2.status).toBe(HTTP_STATUS.HTTP_200_OK);
@@ -423,6 +441,11 @@ describe('Webhooks API Integration', () => {
 
     const [pRow] = await db.select().from(payments).where(eq(payments.id, payment.id));
     expect(pRow?.paidAt?.toISOString()).toBe(synced.paidAt);
+    const events = await db
+      .select()
+      .from(webhookEvents)
+      .where(eq(webhookEvents.orderCode, payment.orderCode));
+    expect(events).toHaveLength(1);
   });
 
   it('recovers CANCELLED payment on late PAID webhook and handles already-PAID order', async () => {
@@ -456,14 +479,17 @@ describe('Webhooks API Integration', () => {
     const [pA] = await db.select().from(payments).where(eq(payments.id, paymentA.id));
     const [oA] = await db.select().from(orders).where(eq(orders.id, orderA.id));
     expect(pA?.status).toBe('PAID');
+    expect(pA?.paidAt).not.toBeNull();
     expect(oA?.status).toBe('PAID');
 
     // (b) Order already PAID via second payment -> late PAID webhook for cancelled first payment
     const { order: orderB, payment: paymentB1 } = await createOrderAndPayment(100000);
-    await fetch(`${baseUrl}/api/v1/payments/${paymentB1.id}/cancel`, {
+    const cancelB1 = await fetch(`${baseUrl}/api/v1/payments/${paymentB1.id}/cancel`, {
       method: 'PATCH',
       headers: { authorization: `Bearer ${token}` },
     });
+    expect(cancelB1.status).toBe(HTTP_STATUS.HTTP_200_OK);
+
     const payB2Res = await fetch(`${baseUrl}/api/v1/payments`, {
       method: 'POST',
       headers: {
@@ -473,10 +499,11 @@ describe('Webhooks API Integration', () => {
       },
       body: JSON.stringify({ orderId: orderB.id }),
     });
+    expect(payB2Res.status).toBe(HTTP_STATUS.HTTP_201_CREATED);
     const paymentB2 = (await payB2Res.json()) as PaymentDTO;
     trackedOrderCodes.push(paymentB2.orderCode);
 
-    await postWebhook(
+    const settleB2 = await postWebhook(
       buildSignedWebhook({
         data: {
           orderCode: paymentB2.orderCode,
@@ -485,6 +512,7 @@ describe('Webhooks API Integration', () => {
         },
       }),
     );
+    expect(settleB2.status).toBe(HTTP_STATUS.HTTP_200_OK);
 
     const lateB1 = await postWebhook(
       buildSignedWebhook({
