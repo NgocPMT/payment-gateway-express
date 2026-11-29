@@ -1,11 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import type { Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
-import { inArray } from 'drizzle-orm';
+import { eq, inArray } from 'drizzle-orm';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 
 import { app } from '../../src/app.js';
 import { db, disconnectDatabase } from '../../src/config/db.js';
+import { env } from '../../src/config/env.js';
 import { disconnectRedis, requireRedis } from '../../src/config/redis.js';
 import {
   accounts,
@@ -16,6 +17,7 @@ import {
 } from '../../src/models/index.js';
 import { authService } from '../../src/modules/auth/auth.service.js';
 import type { OrderDTO } from '../../src/modules/orders/orders.schemas.js';
+import { PAYMENT_ERROR_MESSAGES } from '../../src/modules/payments/payments.constants.js';
 import type {
   PaginatedPaymentsResponse,
   PaymentDTO,
@@ -60,6 +62,8 @@ describe('Payments API Integration', () => {
   }
 
   beforeAll(async () => {
+    expect(env.PAYOS_MOCK_MODE).toBe(true);
+
     await new Promise<void>((resolve) => {
       server = app.listen(0, () => {
         const address = server.address() as AddressInfo;
@@ -133,8 +137,8 @@ describe('Payments API Integration', () => {
       expect(response.status).toBe(HTTP_STATUS.HTTP_401_UNAUTHORIZED);
     });
 
-    it('rejects missing Idempotency-Key header with 400', async () => {
-      const response = await fetch(`${baseUrl}/api/v1/payments`, {
+    it('rejects missing, blank, or oversized Idempotency-Key header with 400', async () => {
+      const missingHeader = await fetch(`${baseUrl}/api/v1/payments`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${userAToken}`,
@@ -142,11 +146,32 @@ describe('Payments API Integration', () => {
         },
         body: JSON.stringify({ orderId: randomUUID() }),
       });
+      expect(missingHeader.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
 
-      expect(response.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+      const blankHeader = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': '   ',
+        },
+        body: JSON.stringify({ orderId: randomUUID() }),
+      });
+      expect(blankHeader.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+
+      const oversizedHeader = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': 'x'.repeat(129),
+        },
+        body: JSON.stringify({ orderId: randomUUID() }),
+      });
+      expect(oversizedHeader.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
     });
 
-    it('rejects invalid orderId or out-of-range expiresInSeconds with 400', async () => {
+    it('rejects invalid orderId or out-of-range expiresInSeconds with 400 and Zod issues', async () => {
       const invalidOrder = await fetch(`${baseUrl}/api/v1/payments`, {
         method: 'POST',
         headers: {
@@ -157,8 +182,11 @@ describe('Payments API Integration', () => {
         body: JSON.stringify({ orderId: 'not-a-uuid' }),
       });
       expect(invalidOrder.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+      const invalidOrderJson = (await invalidOrder.json()) as { issues?: unknown[] };
+      expect(Array.isArray(invalidOrderJson.issues)).toBe(true);
+      expect(invalidOrderJson.issues?.length).toBeGreaterThan(0);
 
-      const invalidExpiry = await fetch(`${baseUrl}/api/v1/payments`, {
+      const lowExpiry = await fetch(`${baseUrl}/api/v1/payments`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${userAToken}`,
@@ -167,7 +195,22 @@ describe('Payments API Integration', () => {
         },
         body: JSON.stringify({ orderId: randomUUID(), expiresInSeconds: 30 }),
       });
-      expect(invalidExpiry.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+      expect(lowExpiry.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+      const lowExpiryJson = (await lowExpiry.json()) as { issues?: unknown[] };
+      expect(Array.isArray(lowExpiryJson.issues)).toBe(true);
+
+      const highExpiry = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: randomUUID(), expiresInSeconds: 86401 }),
+      });
+      expect(highExpiry.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+      const highExpiryJson = (await highExpiry.json()) as { issues?: unknown[] };
+      expect(Array.isArray(highExpiryJson.issues)).toBe(true);
     });
 
     it('creates a payment link, stores MockPayOS Redis state with clamped description, and returns 201', async () => {
@@ -243,7 +286,10 @@ describe('Payments API Integration', () => {
       expect(replayResponse.status, replayBody).toBe(HTTP_STATUS.HTTP_201_CREATED);
       expect(JSON.parse(replayBody) as PaymentDTO).toEqual(firstPayment);
 
-      const mismatchResponse = await fetch(`${baseUrl}/api/v1/payments`, {
+      const dbRows = await db.select().from(payments).where(eq(payments.orderId, order1.id));
+      expect(dbRows).toHaveLength(1);
+
+      const mismatchOrderResponse = await fetch(`${baseUrl}/api/v1/payments`, {
         method: 'POST',
         headers: {
           authorization: `Bearer ${userAToken}`,
@@ -252,7 +298,51 @@ describe('Payments API Integration', () => {
         },
         body: JSON.stringify({ orderId: order2.id }),
       });
-      expect(mismatchResponse.status).toBe(HTTP_STATUS.HTTP_422_UNPROCESSABLE_ENTITY);
+      expect(mismatchOrderResponse.status).toBe(HTTP_STATUS.HTTP_422_UNPROCESSABLE_ENTITY);
+
+      const mismatchExpiryResponse = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': idempotencyKey,
+        },
+        body: JSON.stringify({ orderId: order1.id, expiresInSeconds: 600 }),
+      });
+      expect(mismatchExpiryResponse.status).toBe(HTTP_STATUS.HTTP_422_UNPROCESSABLE_ENTITY);
+    });
+
+    it('prevents duplicate payments under concurrent requests with the same Idempotency-Key', async () => {
+      const order = await createOrder(userAToken, 68000, 'Concurrent payment order');
+      const idempotencyKey = `pay-concurrent-${randomUUID()}`;
+      const concurrentRequests = 5;
+
+      const responses = await Promise.all(
+        Array.from({ length: concurrentRequests }, () =>
+          fetch(`${baseUrl}/api/v1/payments`, {
+            method: 'POST',
+            headers: {
+              authorization: `Bearer ${userAToken}`,
+              'content-type': 'application/json',
+              'idempotency-key': idempotencyKey,
+            },
+            body: JSON.stringify({ orderId: order.id }),
+          }),
+        ),
+      );
+
+      const statuses = responses.map((res) => res.status);
+      const createdCount = statuses.filter((s) => s === HTTP_STATUS.HTTP_201_CREATED).length;
+      const conflictCount = statuses.filter((s) => s === HTTP_STATUS.HTTP_409_CONFLICT).length;
+
+      expect(createdCount).toBeGreaterThanOrEqual(1);
+      expect(createdCount + conflictCount).toBe(concurrentRequests);
+
+      const dbRows = await db.select().from(payments).where(eq(payments.orderId, order.id));
+      expect(dbRows).toHaveLength(1);
+      if (dbRows[0]) {
+        createdOrderCodes.push(dbRows[0].orderCode);
+      }
     });
 
     it('returns 404 when creating a payment for another user order', async () => {
@@ -299,6 +389,27 @@ describe('Payments API Integration', () => {
       });
 
       expect(second.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const secondBody = (await second.json()) as { message: string };
+      expect(secondBody.message).toBe(PAYMENT_ERROR_MESSAGES.ACTIVE_PAYMENT_EXISTS);
+    });
+
+    it('returns 409 when order is not PENDING (e.g. PAID)', async () => {
+      const order = await createOrder(userAToken, 90000, 'Already paid order');
+      await db.update(orders).set({ status: 'PAID' }).where(eq(orders.id, order.id));
+
+      const response = await fetch(`${baseUrl}/api/v1/payments`, {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${userAToken}`,
+          'content-type': 'application/json',
+          'idempotency-key': `pay-paid-order-${randomUUID()}`,
+        },
+        body: JSON.stringify({ orderId: order.id }),
+      });
+
+      expect(response.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+      const body = (await response.json()) as { message: string };
+      expect(body.message).toBe(PAYMENT_ERROR_MESSAGES.ORDER_NOT_PENDING);
     });
   });
 
@@ -374,6 +485,22 @@ describe('Payments API Integration', () => {
       const outOfRangeData = JSON.parse(outOfRangeBody) as PaginatedPaymentsResponse;
       expect(outOfRangeData.items).toEqual([]);
       expect(outOfRangeData.pagination.page).toBe(99);
+
+      const invalidStatus = await fetch(`${baseUrl}/api/v1/payments?status=INVALID`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(invalidStatus.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+      const invalidStatusJson = (await invalidStatus.json()) as { issues?: unknown[] };
+      expect(Array.isArray(invalidStatusJson.issues)).toBe(true);
+
+      const crossTenantFilter = await fetch(`${baseUrl}/api/v1/payments?orderId=${orderA1.id}`, {
+        headers: { authorization: `Bearer ${userBToken}` },
+      });
+      const crossTenantBody = await crossTenantFilter.text();
+      expect(crossTenantFilter.status, crossTenantBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const crossTenantData = JSON.parse(crossTenantBody) as PaginatedPaymentsResponse;
+      expect(crossTenantData.items).toEqual([]);
+      expect(crossTenantData.pagination.total).toBe(0);
     });
   });
 
@@ -417,6 +544,30 @@ describe('Payments API Integration', () => {
         headers: { authorization: `Bearer ${userBToken}` },
       });
       expect(getForeign.status).toBe(HTTP_STATUS.HTTP_404_NOT_FOUND);
+    });
+  });
+
+  describe('OpenAPI Contract', () => {
+    it('exposes core payments paths and PaginatedPaymentsResponse schema in /openapi.json', async () => {
+      const response = await fetch(`${baseUrl}/openapi.json`);
+      expect(response.status).toBe(HTTP_STATUS.HTTP_200_OK);
+
+      const doc = (await response.json()) as {
+        paths: Record<string, unknown>;
+        components?: {
+          schemas?: {
+            PaginatedPaymentsResponse?: {
+              properties?: Record<string, unknown>;
+            };
+          };
+        };
+      };
+
+      expect(doc.paths['/api/v1/payments']).toBeDefined();
+      expect(doc.paths['/api/v1/payments/{id}']).toBeDefined();
+      expect(
+        doc.components?.schemas?.PaginatedPaymentsResponse?.properties?.pagination,
+      ).toBeDefined();
     });
   });
 });

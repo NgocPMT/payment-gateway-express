@@ -135,17 +135,71 @@ describe('PaymentsController', () => {
     spy.mockRestore();
   });
 
-  it('forwards 401 when req.user is missing', async () => {
+  it('forwards 401 when req.user is missing across core endpoints', async () => {
     const controller = new PaymentsController({} as PaymentsService);
-    const req = {} as Request;
-    const res = createMockResponse({ body: { orderId: '11111111-1111-4111-8111-111111111111' } });
+    const nextCreate = vi.fn() as NextFunction;
+    await controller.createPayment(
+      {} as Request,
+      createMockResponse({ body: { orderId: '11111111-1111-4111-8111-111111111111' } }),
+      nextCreate,
+    );
+    expect(nextCreate).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
+    );
+
+    const nextList = vi.fn() as NextFunction;
+    await controller.listPayments(
+      {} as Request,
+      createMockResponse({ query: { page: 1, limit: 20 } }),
+      nextList,
+    );
+    expect(nextList).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
+    );
+
+    const nextGet = vi.fn() as NextFunction;
+    await controller.getPaymentById(
+      {} as Request,
+      createMockResponse({ params: { id: '22222222-2222-4222-8222-222222222222' } }),
+      nextGet,
+    );
+    expect(nextGet).toHaveBeenCalledWith(
+      expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
+    );
+  });
+
+  it('forwards preparePaymentCreation errors to next without calling commit', async () => {
+    const notFoundError = createHttpError(HTTP_STATUS.HTTP_404_NOT_FOUND, 'Order not found');
+    const preparePaymentCreation = vi.fn().mockRejectedValue(notFoundError);
+    const commitPaymentCreation = vi.fn();
+    const compensatePaymentCreation = vi.fn();
+
+    const spy = vi
+      .spyOn(idempotencyMiddleware, 'executeExternalIdempotent')
+      .mockImplementation(async (_res, _status, prepare) => {
+        const prep = await prepare();
+        return commitPaymentCreation(prep);
+      });
+
+    const controller = new PaymentsController({
+      preparePaymentCreation,
+      commitPaymentCreation,
+      compensatePaymentCreation,
+    } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const res = createMockResponse({
+      body: { orderId: '11111111-1111-4111-8111-111111111111' },
+    });
     const next = vi.fn() as NextFunction;
 
     await controller.createPayment(req, res, next);
 
-    expect(next).toHaveBeenCalledWith(
-      expect.objectContaining({ statusCode: HTTP_STATUS.HTTP_401_UNAUTHORIZED }),
-    );
+    expect(commitPaymentCreation).not.toHaveBeenCalled();
+    expect(compensatePaymentCreation).not.toHaveBeenCalled();
+    expect(next).toHaveBeenCalledWith(notFoundError);
+
+    spy.mockRestore();
   });
 
   it('listPayments delegates validated query and returns 200', async () => {
@@ -169,6 +223,20 @@ describe('PaymentsController', () => {
     expect(next).not.toHaveBeenCalled();
   });
 
+  it('listPayments forwards service errors to next', async () => {
+    const dbError = new Error('DB failure');
+    const listPayments = vi.fn().mockRejectedValue(dbError);
+    const controller = new PaymentsController({ listPayments } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const res = createMockResponse({ query: { page: 1, limit: 20 } });
+    const next = vi.fn() as NextFunction;
+
+    await controller.listPayments(req, res, next);
+
+    expect(next).toHaveBeenCalledWith(dbError);
+  });
+
   it('getPaymentById delegates validated param id and returns 200', async () => {
     const payment = createPaymentDtoFixture();
     const getPaymentById = vi.fn().mockResolvedValue(payment);
@@ -184,5 +252,21 @@ describe('PaymentsController', () => {
     expect(res.status).toHaveBeenCalledWith(HTTP_STATUS.HTTP_200_OK);
     expect(res.json).toHaveBeenCalledWith(payment);
     expect(next).not.toHaveBeenCalled();
+  });
+
+  it('getPaymentById forwards service errors to next', async () => {
+    const notFoundError = createHttpError(HTTP_STATUS.HTTP_404_NOT_FOUND, 'Payment not found');
+    const getPaymentById = vi.fn().mockRejectedValue(notFoundError);
+    const controller = new PaymentsController({ getPaymentById } as unknown as PaymentsService);
+
+    const req = { user: { id: 'user-1' } } as Request;
+    const res = createMockResponse({
+      params: { id: '22222222-2222-4222-8222-222222222222' },
+    });
+    const next = vi.fn() as NextFunction;
+
+    await controller.getPaymentById(req, res, next);
+
+    expect(next).toHaveBeenCalledWith(notFoundError);
   });
 });
