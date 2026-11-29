@@ -27,6 +27,16 @@ interface MockStoredPayment {
   status: string;
 }
 
+interface ListPaymentsTestResponse {
+  items: PaymentDTO[];
+  pagination: {
+    page: number;
+    limit: number;
+    total: number;
+    totalPages: number;
+  };
+}
+
 describe('Payments API Integration', () => {
   let server: Server;
   let baseUrl: string;
@@ -296,6 +306,81 @@ describe('Payments API Integration', () => {
       });
 
       expect(second.status).toBe(HTTP_STATUS.HTTP_409_CONFLICT);
+    });
+  });
+
+  describe('GET /api/v1/payments', () => {
+    it('rejects unauthenticated requests with 401', async () => {
+      const response = await fetch(`${baseUrl}/api/v1/payments`);
+      expect(response.status).toBe(HTTP_STATUS.HTTP_401_UNAUTHORIZED);
+    });
+
+    it('lists only owned payments with pagination envelope, filters, and bounds', async () => {
+      const orderA1 = await createOrder(userAToken, 41000, 'List order A1');
+      const orderA2 = await createOrder(userAToken, 42000, 'List order A2');
+      const orderB = await createOrder(userBToken, 43000, 'List order B');
+
+      const createPaymentForOrder = async (token: string, orderId: string): Promise<PaymentDTO> => {
+        const res = await fetch(`${baseUrl}/api/v1/payments`, {
+          method: 'POST',
+          headers: {
+            authorization: `Bearer ${token}`,
+            'content-type': 'application/json',
+            'idempotency-key': `pay-list-${randomUUID()}`,
+          },
+          body: JSON.stringify({ orderId }),
+        });
+        const body = await res.text();
+        expect(res.status, body).toBe(HTTP_STATUS.HTTP_201_CREATED);
+        const payment = JSON.parse(body) as PaymentDTO;
+        createdOrderCodes.push(payment.orderCode);
+        return payment;
+      };
+
+      const paymentA1 = await createPaymentForOrder(userAToken, orderA1.id);
+      const paymentA2 = await createPaymentForOrder(userAToken, orderA2.id);
+      const paymentB = await createPaymentForOrder(userBToken, orderB.id);
+
+      const listResponse = await fetch(`${baseUrl}/api/v1/payments?page=1&limit=10`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const listBody = await listResponse.text();
+      expect(listResponse.status, listBody).toBe(HTTP_STATUS.HTTP_200_OK);
+
+      const listData = JSON.parse(listBody) as ListPaymentsTestResponse;
+      expect(listData.pagination.page).toBe(1);
+      expect(listData.pagination.limit).toBe(10);
+      expect(listData.pagination.total).toBeGreaterThanOrEqual(2);
+      const listedIds = listData.items.map((item) => item.id);
+      expect(listedIds).toContain(paymentA1.id);
+      expect(listedIds).toContain(paymentA2.id);
+      expect(listedIds).not.toContain(paymentB.id);
+
+      const byOrderResponse = await fetch(
+        `${baseUrl}/api/v1/payments?orderId=${orderA1.id}&status=PENDING`,
+        {
+          headers: { authorization: `Bearer ${userAToken}` },
+        },
+      );
+      const byOrderBody = await byOrderResponse.text();
+      expect(byOrderResponse.status, byOrderBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const byOrderData = JSON.parse(byOrderBody) as ListPaymentsTestResponse;
+      expect(byOrderData.items).toHaveLength(1);
+      expect(byOrderData.items[0]?.id).toBe(paymentA1.id);
+
+      const invalidPage = await fetch(`${baseUrl}/api/v1/payments?page=0`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      expect(invalidPage.status).toBe(HTTP_STATUS.HTTP_400_BAD_REQUEST);
+
+      const outOfRangePage = await fetch(`${baseUrl}/api/v1/payments?page=99`, {
+        headers: { authorization: `Bearer ${userAToken}` },
+      });
+      const outOfRangeBody = await outOfRangePage.text();
+      expect(outOfRangePage.status, outOfRangeBody).toBe(HTTP_STATUS.HTTP_200_OK);
+      const outOfRangeData = JSON.parse(outOfRangeBody) as ListPaymentsTestResponse;
+      expect(outOfRangeData.items).toEqual([]);
+      expect(outOfRangeData.pagination.page).toBe(99);
     });
   });
 });
