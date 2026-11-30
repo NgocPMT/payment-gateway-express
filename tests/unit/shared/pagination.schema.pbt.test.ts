@@ -39,7 +39,7 @@ describe('Pagination schemas & helpers (PBT)', () => {
     );
   });
 
-  it('rejects messy or non-integer URL query inputs in paginationQuerySchema without throwing', () => {
+  it('rejects invalid page values independently when limit is valid', () => {
     fc.assert(
       fc.property(
         fc.oneof(
@@ -49,24 +49,45 @@ describe('Pagination schemas & helpers (PBT)', () => {
           fc.constant('abc'),
           fc.constant('1e99'),
           fc.constant(['1', '2']),
-          fc.string({ maxLength: 20 }).filter((s) => !/^\d+$/.test(s) || Number(s) < 1),
+          fc
+            .string({ maxLength: 20 })
+            .filter((s) => !Number.isInteger(Number(s)) || Number(s) < 1),
           fc.integer({ max: 0 }),
         ),
+        (badPage) => {
+          expect(() =>
+            paginationQuerySchema.safeParse({ page: badPage, limit: 10 }),
+          ).not.toThrow();
+
+          expect(paginationQuerySchema.safeParse({ page: badPage, limit: 10 }).success).toBe(
+            false,
+          );
+        },
+      ),
+      { numRuns: RUNS },
+    );
+  });
+
+  it('rejects invalid limit values independently when page is valid', () => {
+    fc.assert(
+      fc.property(
         fc.oneof(
           fc.constant('1.5'),
           fc.constant('-1'),
           fc.constant('0'),
           fc.constant(String(PAGINATION.MAX_LIMIT + 1)),
           fc.constant(['10', '20']),
+          fc.integer({ max: 0 }),
           fc.integer({ min: PAGINATION.MAX_LIMIT + 1 }),
         ),
-        (badPage, badLimit) => {
+        (badLimit) => {
           expect(() =>
-            paginationQuerySchema.safeParse({ page: badPage, limit: badLimit }),
+            paginationQuerySchema.safeParse({ page: 1, limit: badLimit }),
           ).not.toThrow();
 
-          const res = paginationQuerySchema.safeParse({ page: badPage, limit: badLimit });
-          expect(res.success).toBe(false);
+          expect(paginationQuerySchema.safeParse({ page: 1, limit: badLimit }).success).toBe(
+            false,
+          );
         },
       ),
       { numRuns: RUNS },

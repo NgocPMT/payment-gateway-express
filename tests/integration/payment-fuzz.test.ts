@@ -155,7 +155,7 @@ class CancelPaymentCmd implements fc.AsyncCommand<LiveOrderModel, LiveSystem> {
       body: JSON.stringify({ reason: 'Fuzz cancel' }),
     });
 
-    if (target.status === 'PENDING') {
+    if (target.status === 'PENDING' && !model.orderPaid) {
       expect(res.status).toBe(HTTP_STATUS.HTTP_200_OK);
       target.status = 'CANCELLED';
     } else {
