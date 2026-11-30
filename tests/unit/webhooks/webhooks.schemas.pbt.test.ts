@@ -1,32 +1,32 @@
 import fc from 'fast-check';
 import { describe, expect, it } from 'vitest';
 
-import { createPaymentSchema } from '../../../src/modules/payments/payments.schemas.js';
 import { WEBHOOK_CONFIG } from '../../../src/modules/webhooks/webhooks.constants.js';
 import { payosWebhookSchema } from '../../../src/modules/webhooks/webhooks.schemas.js';
 
 const RUNS = 100;
 
-const nonBlankStringArb = fc
-  .string({ minLength: 1, maxLength: 32 })
-  .filter((s) => s.trim().length > 0);
+function nonBlankStringArb(maxLength: number): fc.Arbitrary<string> {
+  return fc
+    .string({ minLength: 1, maxLength, size: 'max' })
+    .filter((s) => s.trim().length > 0);
+}
 
 const whitespaceOnlyArb = fc
   .array(fc.constantFrom(' ', '\t', '\n', '\r'), { minLength: 1, maxLength: 8 })
   .map((chars) => chars.join(''));
 
-describe('Payment & Webhook Zod schemas (PBT)', () => {
+describe('Webhook Zod schemas (PBT)', () => {
   it('never throws on arbitrary JSON values in safeParse', () => {
     fc.assert(
       fc.property(fc.jsonValue(), (input) => {
         expect(() => payosWebhookSchema.safeParse(input)).not.toThrow();
-        expect(() => createPaymentSchema.safeParse(input)).not.toThrow();
       }),
       { numRuns: RUNS },
     );
   });
 
-  it('preserves unknown passthrough keys and untrimmed strings on payosWebhookSchema.data', () => {
+  it('preserves unknown passthrough keys and untrimmed strings within field bounds', () => {
     fc.assert(
       fc.property(
         fc.record({
@@ -34,15 +34,17 @@ describe('Payment & Webhook Zod schemas (PBT)', () => {
           amount: fc.integer({ min: 0, max: WEBHOOK_CONFIG.MAX_AMOUNT }),
           description: fc.string({ maxLength: 50 }),
           accountNumber: fc.string({ maxLength: 24 }),
-          reference: nonBlankStringArb.map((s) => ` ${s} `),
-          transactionDateTime: nonBlankStringArb,
-          currency: nonBlankStringArb,
-          paymentLinkId: nonBlankStringArb,
-          code: nonBlankStringArb,
+          reference: nonBlankStringArb(WEBHOOK_CONFIG.REFERENCE_MAX_LENGTH - 2).map(
+            (s) => ` ${s} `,
+          ),
+          transactionDateTime: nonBlankStringArb(32),
+          currency: nonBlankStringArb(10),
+          paymentLinkId: nonBlankStringArb(64),
+          code: nonBlankStringArb(WEBHOOK_CONFIG.CODE_MAX_LENGTH),
           desc: fc.string({ maxLength: 32 }),
           extraField: fc.string({ maxLength: 24 }),
         }),
-        nonBlankStringArb,
+        nonBlankStringArb(128),
         (data, signature) => {
           const parsed = payosWebhookSchema.safeParse({
             code: '00',

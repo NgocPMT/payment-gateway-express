@@ -27,16 +27,41 @@ const webhookDataArb: fc.Arbitrary<WebhookData & Record<string, unknown>> = fc.r
   virtualAccountNumber: fc.option(fc.string({ maxLength: 24 }), { nil: null }),
 });
 
+const extraValueArb = fc.oneof(
+  fc.string({ maxLength: 20 }),
+  fc.integer(),
+  fc.boolean(),
+  fc.constant(null),
+  fc.constant(undefined),
+  fc.array(fc.oneof(fc.integer(), fc.string({ maxLength: 10 })), { maxLength: 3 }),
+  fc.record({ nested: fc.string({ maxLength: 10 }), count: fc.integer() }),
+);
+
+function permuteEntries<T extends Record<string, unknown>>(obj: T, seed: number): T {
+  const entries = Object.entries(obj);
+  let state = (seed >>> 0) || 1;
+  for (let i = entries.length - 1; i > 0; i--) {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    const tmp = entries[i]!;
+    entries[i] = entries[j]!;
+    entries[j] = tmp;
+  }
+  return Object.fromEntries(entries) as T;
+}
+
 describe('PayOS webhook signing (PBT)', () => {
   const client = new MockPayosClient({ checksumKey: TEST_CHECKSUM });
 
-  it('round-trips arbitrary WebhookData + passthrough fields through HMAC verification', async () => {
+  it('round-trips arbitrary WebhookData + passthrough fields (scalars, null, undefined, arrays, objects)', async () => {
     await fc.assert(
       fc.asyncProperty(
         webhookDataArb,
         fc.dictionary(
-          fc.string({ minLength: 1, maxLength: 12 }).filter((k) => /^[a-zA-Z][a-zA-Z0-9]*$/.test(k)),
-          fc.oneof(fc.string({ maxLength: 20 }), fc.integer(), fc.boolean()),
+          fc
+            .string({ minLength: 1, maxLength: 12 })
+            .filter((k) => /^[a-zA-Z][a-zA-Z0-9]*$/.test(k)),
+          extraValueArb,
           { maxKeys: 4 },
         ),
         async (baseData, extra) => {
@@ -60,32 +85,60 @@ describe('PayOS webhook signing (PBT)', () => {
 
   it('produces identical signatures regardless of property insertion order', () => {
     fc.assert(
-      fc.property(webhookDataArb, (data) => {
-        const reversed = Object.fromEntries(Object.entries(data).reverse()) as WebhookData;
+      fc.property(webhookDataArb, fc.nat(), (data, seed) => {
+        const permuted = permuteEntries(data, seed);
         expect(signPayosWebhookData(data, TEST_CHECKSUM)).toBe(
-          signPayosWebhookData(reversed, TEST_CHECKSUM),
+          signPayosWebhookData(permuted, TEST_CHECKSUM),
         );
       }),
       { numRuns: RUNS },
     );
   });
 
-  it('rejects verification when amount or signature is tampered', async () => {
+  it('rejects verification when amount is tampered', async () => {
     await fc.assert(
-      fc.asyncProperty(webhookDataArb, fc.integer({ min: 1, max: 1000 }), async (data, delta) => {
-        const signature = signPayosWebhookData(data, TEST_CHECKSUM);
-        const tamperedData: WebhookData = { ...data, amount: data.amount + delta };
+      fc.asyncProperty(
+        webhookDataArb,
+        fc.integer({ min: 1, max: 1000 }),
+        async (data, delta) => {
+          const signature = signPayosWebhookData(data, TEST_CHECKSUM);
+          const tamperedData: WebhookData = { ...data, amount: data.amount + delta };
 
-        await expect(
-          client.verifyPaymentWebhookData({
-            code: data.code,
-            desc: data.desc,
-            success: true,
-            data: tamperedData,
-            signature,
-          }),
-        ).rejects.toThrow('Invalid PayOS webhook signature');
-      }),
+          await expect(
+            client.verifyPaymentWebhookData({
+              code: data.code,
+              desc: data.desc,
+              success: true,
+              data: tamperedData,
+              signature,
+            }),
+          ).rejects.toThrow('Invalid PayOS webhook signature');
+        },
+      ),
+      { numRuns: RUNS },
+    );
+  });
+
+  it('rejects verification when signature is arbitrary or mutated', async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        webhookDataArb,
+        fc.string({ maxLength: 80 }),
+        async (data, bogusSignature) => {
+          const validSignature = signPayosWebhookData(data, TEST_CHECKSUM);
+          fc.pre(bogusSignature !== validSignature);
+
+          await expect(
+            client.verifyPaymentWebhookData({
+              code: data.code,
+              desc: data.desc,
+              success: true,
+              data,
+              signature: bogusSignature,
+            }),
+          ).rejects.toThrow('Invalid PayOS webhook signature');
+        },
+      ),
       { numRuns: RUNS },
     );
   });

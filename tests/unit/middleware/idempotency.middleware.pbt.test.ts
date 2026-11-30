@@ -5,25 +5,37 @@ import { computeRequestHash } from '../../../src/middleware/idempotency.middlewa
 
 const RUNS = 100;
 
-function shuffleKeys(value: unknown): unknown {
+function permuteKeys(value: unknown, seed: number): unknown {
   if (value === null || typeof value !== 'object') {
     return value;
   }
 
   if (Array.isArray(value)) {
-    return value.map(shuffleKeys);
+    return value.map((item, idx) => permuteKeys(item, seed + idx + 1));
   }
 
-  const entries = Object.entries(value as Record<string, unknown>);
-  const reversed = [...entries].reverse().map(([k, v]) => [k, shuffleKeys(v)] as const);
-  return Object.fromEntries(reversed);
+  const entries = Object.entries(value as Record<string, unknown>).map(
+    ([k, v], idx) => [k, permuteKeys(v, seed + idx + 1)] as const,
+  );
+  // Deterministic Fisher-Yates permutation driven by fast-check integer seed
+  let state = (seed >>> 0) || 1;
+  for (let i = entries.length - 1; i > 0; i--) {
+    state = (state * 1664525 + 1013904223) >>> 0;
+    const j = state % (i + 1);
+    const tmp = entries[i]!;
+    entries[i] = entries[j]!;
+    entries[j] = tmp;
+  }
+  return Object.fromEntries(entries);
 }
 
 describe('computeRequestHash (PBT)', () => {
-  it('produces identical hashes regardless of object key order at any depth', () => {
+  it('produces identical hashes regardless of object key permutation at any depth', () => {
     fc.assert(
-      fc.property(fc.jsonValue(), (payload) => {
-        expect(computeRequestHash(payload)).toBe(computeRequestHash(shuffleKeys(payload)));
+      fc.property(fc.jsonValue(), fc.nat(), (payload, seed) => {
+        expect(computeRequestHash(payload)).toBe(
+          computeRequestHash(permuteKeys(payload, seed)),
+        );
       }),
       { numRuns: RUNS },
     );
@@ -44,9 +56,12 @@ describe('computeRequestHash (PBT)', () => {
   it('hashes Date instances identically to their ISO string representation', () => {
     fc.assert(
       fc.property(
-        fc.date({ min: new Date('2000-01-01T00:00:00.000Z'), max: new Date('2040-01-01T00:00:00.000Z') }),
+        fc.date({
+          min: new Date('2000-01-01T00:00:00.000Z'),
+          max: new Date('2040-01-01T00:00:00.000Z'),
+          noInvalidDate: true,
+        }),
         (date) => {
-          fc.pre(!Number.isNaN(date.getTime()));
           expect(computeRequestHash({ createdAt: date })).toBe(
             computeRequestHash({ createdAt: date.toISOString() }),
           );
@@ -58,14 +73,12 @@ describe('computeRequestHash (PBT)', () => {
 
   it('produces distinct SHA-256 digests for distinct scalar payloads', () => {
     fc.assert(
-      fc.property(
-        fc.string(),
-        fc.string(),
-        (a, b) => {
-          fc.pre(a !== b);
-          expect(computeRequestHash({ value: a })).not.toBe(computeRequestHash({ value: b }));
-        },
-      ),
+      fc.property(fc.string(), fc.string(), (a, b) => {
+        fc.pre(a !== b);
+        expect(computeRequestHash({ value: a })).not.toBe(
+          computeRequestHash({ value: b }),
+        );
+      }),
       { numRuns: RUNS },
     );
   });
