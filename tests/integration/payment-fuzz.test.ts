@@ -329,6 +329,60 @@ class DeliverWebhookCmd implements fc.AsyncCommand<LiveOrderModel, LiveSystem> {
   }
 }
 
+class HostileWebhookCmd implements fc.AsyncCommand<LiveOrderModel, LiveSystem> {
+  constructor(
+    private readonly mode: 'WRONG_AMOUNT' | 'FORGED_SIG',
+    private readonly selector: number,
+  ) {}
+
+  check(model: Readonly<LiveOrderModel>): boolean {
+    return model.payments.length > 0;
+  }
+
+  async run(model: LiveOrderModel, real: LiveSystem): Promise<void> {
+    const target = model.payments[this.selector % model.payments.length]!;
+    const amount = this.mode === 'WRONG_AMOUNT' ? model.amount + 1 : model.amount;
+
+    const data: PayosWebhookPayload['data'] = {
+      orderCode: target.orderCode,
+      amount,
+      description: 'Hostile webhook',
+      accountNumber: '12345678',
+      reference: `REF-HOSTILE-${randomUUID().slice(0, 8)}`,
+      transactionDateTime: '2026-11-30 09:40:00',
+      currency: 'VND',
+      paymentLinkId: target.paymentLinkId,
+      code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
+      desc: 'success',
+    };
+
+    const signature =
+      this.mode === 'FORGED_SIG'
+        ? 'forged-signature-0000'
+        : signPayosWebhookData(data as WebhookData, env.PAYOS_CHECKSUM_KEY);
+
+    const res = await fetch(`${real.baseUrl}/api/v1/webhooks/payos`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({
+        code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
+        desc: 'success',
+        success: true,
+        data,
+        signature,
+      }),
+    });
+
+    expect(res.status).toBeGreaterThanOrEqual(400);
+    expect(res.status).toBeLessThan(500);
+    await assertDbInvariants(model);
+  }
+
+  toString(): string {
+    return `HostileWebhook(${this.mode},${this.selector})`;
+  }
+}
+
 describe('Payment & Webhook Fuzz / State-Machine Integration', () => {
   let server: Server | undefined;
   let baseUrl: string;
@@ -396,40 +450,76 @@ describe('Payment & Webhook Fuzz / State-Machine Integration', () => {
     }
   });
 
-  it('fuzzes POST /api/v1/payments across malformed JSON and structured controller/DB boundary inputs', async () => {
+  it('fuzzes POST /api/v1/payments with broken JSON, wrong Content-Type, real orderId boundaries, and Idempotency-Key conflicts', async () => {
+    const orderRes = await fetch(`${baseUrl}/api/v1/orders`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'idempotency-key': `fuzz-frontdoor-order-${randomUUID()}`,
+      },
+      body: JSON.stringify({ amount: 150000, description: 'Frontdoor fuzz order' }),
+    });
+    expect(orderRes.status).toBe(HTTP_STATUS.HTTP_201_CREATED);
+    const realOrder = (await orderRes.json()) as OrderDTO;
+
+    const reusedKey = `reused-mismatch-${randomUUID()}`;
+    const seedRes = await fetch(`${baseUrl}/api/v1/payments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'idempotency-key': reusedKey,
+      },
+      body: JSON.stringify({ orderId: realOrder.id, expiresInSeconds: 600 }),
+    });
+    expect(seedRes.status).toBe(HTTP_STATUS.HTTP_201_CREATED);
+    const seedPayment = (await seedRes.json()) as PaymentDTO;
+    trackedOrderCodes.push(seedPayment.orderCode);
+
     await fc.assert(
       fc.asyncProperty(
         fc.oneof(
-          fc.jsonValue().map((v) => ({
-            rawBody: JSON.stringify(v),
-            key: `fuzz-raw-${randomUUID()}`,
-          })),
+          fc.constant({
+            rawBody: '{"orderId": broken',
+            contentType: 'application/json',
+            key: `bad-json-${randomUUID()}`,
+          }),
+          fc.constant({
+            rawBody: JSON.stringify({ orderId: realOrder.id }),
+            contentType: 'text/plain',
+            key: `bad-ct-${randomUUID()}`,
+          }),
           fc
-            .record({
-              orderId: fc.uuid(),
-              expiresInSeconds: fc.oneof(
-                fc.integer({ min: -10, max: 100_000 }),
-                fc.constant(undefined),
-              ),
-              idempotencyKey: fc.oneof(
-                fc.constant(`fuzz-struct-${randomUUID()}`),
-                fc.constant('   '),
-                fc.string({ minLength: 129, maxLength: 160 }),
-              ),
-            })
-            .map(({ orderId, expiresInSeconds, idempotencyKey }) => ({
-              rawBody: JSON.stringify(
-                expiresInSeconds !== undefined ? { orderId, expiresInSeconds } : { orderId },
-              ),
-              key: idempotencyKey,
+            .oneof(
+              fc.constant(-1),
+              fc.constant(0),
+              fc.constant(1.5),
+              fc.constant(999_999_999),
+            )
+            .map((badExpiry) => ({
+              rawBody: JSON.stringify({
+                orderId: realOrder.id,
+                expiresInSeconds: badExpiry,
+              }),
+              contentType: 'application/json',
+              key: `bad-exp-${randomUUID()}`,
             })),
+          fc.integer({ min: 601, max: 900 }).map((changedExpiry) => ({
+            rawBody: JSON.stringify({
+              orderId: realOrder.id,
+              expiresInSeconds: changedExpiry,
+            }),
+            contentType: 'application/json',
+            key: reusedKey,
+          })),
         ),
-        async ({ rawBody, key }) => {
+        async ({ rawBody, contentType, key }) => {
           const res = await fetch(`${baseUrl}/api/v1/payments`, {
             method: 'POST',
             headers: {
               authorization: `Bearer ${token}`,
-              'content-type': 'application/json',
+              'content-type': contentType,
               'idempotency-key': key,
             },
             body: rawBody,
@@ -443,78 +533,122 @@ describe('Payment & Webhook Fuzz / State-Machine Integration', () => {
     );
   });
 
-  it('fuzzes POST /api/v1/webhooks/payos across malformed JSON and schema-valid signed/unsigned payloads', async () => {
+  it('fuzzes POST /api/v1/webhooks/payos against real orderCode with wrong amounts, forged signatures, and extreme numbers', async () => {
+    const orderRes = await fetch(`${baseUrl}/api/v1/orders`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'idempotency-key': `fuzz-wh-order-${randomUUID()}`,
+      },
+      body: JSON.stringify({ amount: 175000, description: 'Webhook fuzz order' }),
+    });
+    expect(orderRes.status).toBe(HTTP_STATUS.HTTP_201_CREATED);
+    const order = (await orderRes.json()) as OrderDTO;
+
+    const payRes = await fetch(`${baseUrl}/api/v1/payments`, {
+      method: 'POST',
+      headers: {
+        authorization: `Bearer ${token}`,
+        'content-type': 'application/json',
+        'idempotency-key': `fuzz-wh-pay-${randomUUID()}`,
+      },
+      body: JSON.stringify({ orderId: order.id }),
+    });
+    expect(payRes.status).toBe(HTTP_STATUS.HTTP_201_CREATED);
+    const payment = (await payRes.json()) as PaymentDTO;
+    trackedOrderCodes.push(payment.orderCode);
+
     await fc.assert(
       fc.asyncProperty(
         fc.oneof(
-          fc.jsonValue().map((v) => ({
-            body: JSON.stringify(v),
-            expectSuccess: false,
-          })),
-          fc
-            .record({
-              orderCode: fc.integer({ min: 1_000_000_000, max: 9_000_000_000 }),
-              amount: fc.integer({ min: 0, max: 1_000_000 }),
-              signValid: fc.boolean(),
-              extraTag: fc.string({ maxLength: 16 }),
-            })
-            .map(({ orderCode, amount, signValid, extraTag }) => {
-              const data: PayosWebhookPayload['data'] = {
-                orderCode,
-                amount,
-                description: 'Unknown order fuzz',
+          fc.constant('{malformed json'),
+          fc.integer({ min: 1, max: 10_000 }).map((delta) => {
+            const data: PayosWebhookPayload['data'] = {
+              orderCode: payment.orderCode,
+              amount: payment.amount + delta,
+              description: 'Wrong amount',
+              accountNumber: '12345678',
+              reference: `REF-WA-${randomUUID().slice(0, 8)}`,
+              transactionDateTime: '2026-11-30 09:30:00',
+              currency: 'VND',
+              paymentLinkId: payment.paymentLinkId,
+              code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
+              desc: 'success',
+            };
+            return JSON.stringify({
+              code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
+              desc: 'success',
+              success: true,
+              data,
+              signature: signPayosWebhookData(data as WebhookData, env.PAYOS_CHECKSUM_KEY),
+            });
+          }),
+          fc.string({ minLength: 1, maxLength: 64 }).map((badSig) => {
+            const data: PayosWebhookPayload['data'] = {
+              orderCode: payment.orderCode,
+              amount: payment.amount,
+              description: 'Forged sig',
+              accountNumber: '12345678',
+              reference: `REF-FS-${randomUUID().slice(0, 8)}`,
+              transactionDateTime: '2026-11-30 09:30:00',
+              currency: 'VND',
+              paymentLinkId: payment.paymentLinkId,
+              code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
+              desc: 'success',
+            };
+            return JSON.stringify({
+              code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
+              desc: 'success',
+              success: true,
+              data,
+              signature: badSig === '0' ? 'forged' : badSig,
+            });
+          }),
+          fc.constantFrom(-1, 2_147_483_648).map((extremeAmount) =>
+            JSON.stringify({
+              code: '00',
+              desc: 'extreme',
+              success: true,
+              data: {
+                orderCode: payment.orderCode,
+                amount: extremeAmount,
+                description: 'Extreme amount',
                 accountNumber: '12345678',
-                reference: `REF-UNK-${randomUUID().slice(0, 8)}`,
+                reference: `REF-EX-${randomUUID().slice(0, 8)}`,
                 transactionDateTime: '2026-11-30 09:30:00',
                 currency: 'VND',
-                paymentLinkId: `pl-${orderCode}`,
-                code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
-                desc: 'success',
-                extraTag,
-              };
-              const signature = signValid
-                ? signPayosWebhookData(data as WebhookData, env.PAYOS_CHECKSUM_KEY)
-                : 'tampered-invalid-signature';
-
-              return {
-                body: JSON.stringify({
-                  code: WEBHOOK_CONFIG.PAYOS_SUCCESS_CODE,
-                  desc: 'success',
-                  success: true,
-                  data,
-                  signature,
-                }),
-                expectSuccess: signValid,
-              };
+                paymentLinkId: payment.paymentLinkId,
+                code: '00',
+                desc: 'ok',
+              },
+              signature: 'sig',
             }),
+          ),
         ),
-        async ({ body, expectSuccess }) => {
+        async (rawBody) => {
           const res = await fetch(`${baseUrl}/api/v1/webhooks/payos`, {
             method: 'POST',
             headers: { 'content-type': 'application/json' },
-            body,
+            body: rawBody,
           });
 
-          if (expectSuccess) {
-            expect(res.status).toBe(HTTP_STATUS.HTTP_200_OK);
-            const parsed = (await res.json()) as PayosWebhookResponse;
-            expect(parsed).toEqual({
-              received: true,
-              duplicate: false,
-              ignored: true,
-            });
-          } else {
-            expect(res.status).toBeGreaterThanOrEqual(400);
-            expect(res.status).toBeLessThan(500);
-          }
+          expect(res.status).toBeGreaterThanOrEqual(400);
+          expect(res.status).toBeLessThan(500);
         },
       ),
       { numRuns: 25 },
     );
+
+    const [unchangedPayment] = await db
+      .select()
+      .from(payments)
+      .where(eq(payments.id, payment.id));
+    expect(unchangedPayment?.status).toBe('PENDING');
   });
 
   it(
-    'preserves exact payment and order invariants across random live command sequences',
+    'preserves exact payment and order invariants across random live command sequences with hostile steps',
     async () => {
       const commandArb = fc.commands(
         [
@@ -532,38 +666,47 @@ describe('Payment & Webhook Fuzz / State-Machine Integration', () => {
               fc.nat(),
             )
             .map(([kind, selector]) => new DeliverWebhookCmd(kind, selector)),
+          fc
+            .tuple(
+              fc.constantFrom('WRONG_AMOUNT' as const, 'FORGED_SIG' as const),
+              fc.nat(),
+            )
+            .map(([mode, selector]) => new HostileWebhookCmd(mode, selector)),
         ],
-        { maxCommands: 6 },
+        { maxCommands: 10 },
       );
 
       await fc.assert(
-        fc.asyncProperty(commandArb, async (cmds) => {
-          const amount = 200000;
-          const orderRes = await fetch(`${baseUrl}/api/v1/orders`, {
-            method: 'POST',
-            headers: {
-              authorization: `Bearer ${token}`,
-              'content-type': 'application/json',
-              'idempotency-key': `fuzz-order-${randomUUID()}`,
-            },
-            body: JSON.stringify({ amount, description: 'Fuzz state-machine order' }),
-          });
-          expect(orderRes.status).toBe(HTTP_STATUS.HTTP_201_CREATED);
-          const order = (await orderRes.json()) as OrderDTO;
+        fc.asyncProperty(
+          fc.integer({ min: 10_000, max: 5_000_000 }),
+          commandArb,
+          async (amount, cmds) => {
+            const orderRes = await fetch(`${baseUrl}/api/v1/orders`, {
+              method: 'POST',
+              headers: {
+                authorization: `Bearer ${token}`,
+                'content-type': 'application/json',
+                'idempotency-key': `fuzz-order-${randomUUID()}`,
+              },
+              body: JSON.stringify({ amount, description: 'Fuzz state-machine order' }),
+            });
+            expect(orderRes.status).toBe(HTTP_STATUS.HTTP_201_CREATED);
+            const order = (await orderRes.json()) as OrderDTO;
 
-          const model: LiveOrderModel = {
-            orderId: order.id,
-            amount,
-            orderPaid: false,
-            payments: [],
-            deliveredRefs: [],
-          };
+            const model: LiveOrderModel = {
+              orderId: order.id,
+              amount,
+              orderPaid: false,
+              payments: [],
+              deliveredRefs: [],
+            };
 
-          await fc.asyncModelRun(
-            () => ({ model, real: { baseUrl, token, trackedOrderCodes } }),
-            cmds,
-          );
-        }),
+            await fc.asyncModelRun(
+              () => ({ model, real: { baseUrl, token, trackedOrderCodes } }),
+              cmds,
+            );
+          },
+        ),
         { numRuns: 15 },
       );
     },

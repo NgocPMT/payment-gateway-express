@@ -17,7 +17,6 @@ function permuteKeys(value: unknown, seed: number): unknown {
   const entries = Object.entries(value as Record<string, unknown>).map(
     ([k, v], idx) => [k, permuteKeys(v, seed + idx + 1)] as const,
   );
-  // Deterministic Fisher-Yates permutation driven by fast-check integer seed
   let state = (seed >>> 0) || 1;
   for (let i = entries.length - 1; i > 0; i--) {
     state = (state * 1664525 + 1013904223) >>> 0;
@@ -67,6 +66,24 @@ describe('computeRequestHash (PBT)', () => {
           );
         },
       ),
+      { numRuns: RUNS },
+    );
+  });
+
+  it('handles tricky JS edge values (-0, undefined properties, __proto__ keys) deterministically', () => {
+    fc.assert(
+      fc.property(fc.string({ maxLength: 20 }), (val) => {
+        expect(computeRequestHash({ n: -0 })).toBe(computeRequestHash({ n: 0 }));
+        expect(computeRequestHash({ a: val, b: undefined })).toBe(
+          computeRequestHash({ a: val }),
+        );
+
+        const withProto = Object.defineProperty({}, '__proto__', {
+          value: { admin: val },
+          enumerable: true,
+        });
+        expect(() => computeRequestHash(withProto)).not.toThrow();
+      }),
       { numRuns: RUNS },
     );
   });

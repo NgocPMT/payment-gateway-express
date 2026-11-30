@@ -7,19 +7,20 @@ import { MockPayosClient, signPayosWebhookData } from '../../../src/config/payos
 const RUNS = 100;
 const TEST_CHECKSUM = 'test-pbt-checksum-key-123456';
 
-const nonBlankAscii = fc
-  .string({ minLength: 1, maxLength: 32 })
-  .filter((s) => s.trim().length > 0 && !s.includes('&') && !s.includes('='));
+// Deliberately allow '&', '=', and special characters inside field values
+const nonBlankString = fc
+  .string({ minLength: 1, maxLength: 32, size: 'max' })
+  .filter((s) => s.trim().length > 0);
 
 const webhookDataArb: fc.Arbitrary<WebhookData & Record<string, unknown>> = fc.record({
   orderCode: fc.integer({ min: 1, max: 9_000_000_000_000 }),
   amount: fc.integer({ min: 0, max: 100_000_000 }),
   description: fc.string({ maxLength: 64 }),
   accountNumber: fc.string({ maxLength: 24 }),
-  reference: nonBlankAscii,
-  transactionDateTime: nonBlankAscii,
+  reference: nonBlankString,
+  transactionDateTime: nonBlankString,
   currency: fc.constant('VND'),
-  paymentLinkId: nonBlankAscii,
+  paymentLinkId: nonBlankString,
   code: fc.constantFrom('00', '01', '09'),
   desc: fc.string({ maxLength: 32 }),
   counterAccountBankId: fc.option(fc.string({ maxLength: 16 }), { nil: null }),
@@ -53,7 +54,7 @@ function permuteEntries<T extends Record<string, unknown>>(obj: T, seed: number)
 describe('PayOS webhook signing (PBT)', () => {
   const client = new MockPayosClient({ checksumKey: TEST_CHECKSUM });
 
-  it('round-trips arbitrary WebhookData + passthrough fields (scalars, null, undefined, arrays, objects)', async () => {
+  it('round-trips arbitrary WebhookData (including &/= and all extra value types) through HMAC verification', async () => {
     await fc.assert(
       fc.asyncProperty(
         webhookDataArb,

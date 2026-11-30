@@ -26,7 +26,7 @@ describe('Webhook Zod schemas (PBT)', () => {
     );
   });
 
-  it('preserves unknown passthrough keys and untrimmed strings within field bounds', () => {
+  it('preserves unknown passthrough keys and untrimmed strings up to max boundary lengths', () => {
     fc.assert(
       fc.property(
         fc.record({
@@ -64,6 +64,67 @@ describe('Webhook Zod schemas (PBT)', () => {
         },
       ),
       { numRuns: RUNS },
+    );
+  });
+
+  it('rejects 32-bit integer overflow amounts and over-limit code/reference lengths', () => {
+    fc.assert(
+      fc.property(
+        fc.integer({ min: WEBHOOK_CONFIG.MAX_AMOUNT + 1, max: WEBHOOK_CONFIG.MAX_AMOUNT + 10_000 }),
+        (overflowAmount) => {
+          const baseData = {
+            orderCode: 12345,
+            amount: overflowAmount,
+            description: 'order',
+            accountNumber: '123',
+            reference: 'REF-1',
+            transactionDateTime: '2026-11-30 09:00:00',
+            currency: 'VND',
+            paymentLinkId: 'pl-123',
+            code: '00',
+            desc: 'ok',
+          };
+
+          expect(
+            payosWebhookSchema.safeParse({
+              code: '00',
+              desc: 'ok',
+              success: true,
+              data: baseData,
+              signature: 'sig',
+            }).success,
+          ).toBe(false);
+
+          expect(
+            payosWebhookSchema.safeParse({
+              code: '00',
+              desc: 'ok',
+              success: true,
+              data: {
+                ...baseData,
+                amount: WEBHOOK_CONFIG.MAX_AMOUNT,
+                code: 'X'.repeat(WEBHOOK_CONFIG.CODE_MAX_LENGTH + 1),
+              },
+              signature: 'sig',
+            }).success,
+          ).toBe(false);
+
+          expect(
+            payosWebhookSchema.safeParse({
+              code: '00',
+              desc: 'ok',
+              success: true,
+              data: {
+                ...baseData,
+                amount: WEBHOOK_CONFIG.MAX_AMOUNT,
+                reference: 'R'.repeat(WEBHOOK_CONFIG.REFERENCE_MAX_LENGTH + 1),
+              },
+              signature: 'sig',
+            }).success,
+          ).toBe(false);
+        },
+      ),
+      { numRuns: 50 },
     );
   });
 
